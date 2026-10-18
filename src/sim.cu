@@ -2,6 +2,7 @@
 #include <cstdlib>
 #include <cmath>
 #include <cuda_runtime.h>
+#include <vector>
 
 #ifndef LENS_PREVIEW
 #define LENS_PREVIEW 1
@@ -22,6 +23,14 @@ __host__ __device__ inline float3 operator+(float3 a, float3 b) { return make_fl
 __host__ __device__ inline float3 operator*(float3 a, float s)  { return make_float3(a.x*s, a.y*s, a.z*s); }
 __host__ __device__ inline float  dot(float3 a, float3 b)       { return a.x*b.x + a.y*b.y + a.z*b.z; }
 __host__ __device__ inline float3 normalize(float3 a)           { return a * (1.0f / sqrtf(dot(a, a))); }
+
+// Mass points as separate device arrays (structure-of-arrays)
+struct Masses {
+    const float *x, *y, *z;   // positions
+    const float *k;           // strength of each mass
+    int   n;                  // number of mass points
+    float eps2;               // softening term, squared
+};
 
 struct Params {
     int    width, height;      // observer-plane resolution in pixels
@@ -64,8 +73,9 @@ __device__ inline uchar4 shade_source(float2 s, float checker)
 }
 #endif
 
-__global__ void trace_kernel(Params p, float2* src_map, uchar4* image)
+__global__ void trace_kernel(Params p, Masses m, float2* src_map, uchar4* image)
 {
+    (void)m;   // not used yet; integrate_step will consume it later
     // mapping cuda thread to 2d grid
     int px = blockIdx.x * blockDim.x + threadIdx.x;
     int py = blockIdx.y * blockDim.y + threadIdx.y;
@@ -152,6 +162,42 @@ int main()
     #endif
 
     size_t n = (size_t)p.width * p.height;
+    
+        // ---- masses: host test data (replace with a file loader later) ----
+    std::vector<float> hx = { -2.f,  3.f };
+    std::vector<float> hy = {  0.f,  1.f };
+    std::vector<float> hz = { 50.f, 51.f };
+    std::vector<float> hk = {  1.f,  0.5f };
+    int    nm = (int)hx.size();
+    size_t mb = nm * sizeof(float);
+
+    // ---- masses: device arrays ----
+    float *dx = nullptr, *dy = nullptr, *dz = nullptr, *dk = nullptr;
+    CUDA_CHECK(cudaMalloc(&dx, mb));
+    CUDA_CHECK(cudaMalloc(&dy, mb));
+    CUDA_CHECK(cudaMalloc(&dz, mb));
+    CUDA_CHECK(cudaMalloc(&dk, mb));
+    CUDA_CHECK(cudaMemcpy(dx, hx.data(), mb, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dy, hy.data(), mb, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dz, hz.data(), mb, cudaMemcpyHostToDevice));
+    CUDA_CHECK(cudaMemcpy(dk, hk.data(), mb, cudaMemcpyHostToDevice));
+    Masses m = { dx, dy, dz, dk, nm, 4e-4f };
+
+    // ---- test: copy back and compare with the originals ----
+    {
+        std::vector<float> cx(nm), cy(nm), cz(nm), ck(nm);
+        CUDA_CHECK(cudaMemcpy(cx.data(), dx, mb, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(cy.data(), dy, mb, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(cz.data(), dz, mb, cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(ck.data(), dk, mb, cudaMemcpyDeviceToHost));
+        for (int i = 0; i < nm; ++i) {
+            if (cx[i] != hx[i] || cy[i] != hy[i] || cz[i] != hz[i] || ck[i] != hk[i]) {
+                printf("masses round-trip FAILED at index %d\n", i);
+                exit(1);
+            }
+        }
+        printf("masses round-trip OK (%d points)\n", nm);
+    }
 
     float2* d_src = nullptr;
     uchar4* d_img = nullptr;
@@ -163,7 +209,7 @@ int main()
     dim3 grid((p.width  + block.x - 1) / block.x,
               (p.height + block.y - 1) / block.y);
 
-    trace_kernel<<<grid, block>>>(p, d_src, d_img);
+    trace_kernel<<<grid, block>>>(p, m, d_src, d_img);
     CUDA_CHECK(cudaGetLastError());
     CUDA_CHECK(cudaDeviceSynchronize());
 
@@ -183,6 +229,10 @@ int main()
 
     free(h_src);
     CUDA_CHECK(cudaFree(d_src));
+    CUDA_CHECK(cudaFree(dx));
+    CUDA_CHECK(cudaFree(dy));
+    CUDA_CHECK(cudaFree(dz));
+    CUDA_CHECK(cudaFree(dk));
     return 0;
 }
 
