@@ -21,6 +21,8 @@
     } while (0)
 
 __host__ __device__ inline float3 operator+(float3 a, float3 b) { return make_float3(a.x+b.x, a.y+b.y, a.z+b.z); }
+// added subtraction, used by the impact-vector math in physics.cuh
+__host__ __device__ inline float3 operator-(float3 a, float3 b) { return make_float3(a.x-b.x, a.y-b.y, a.z-b.z); }
 __host__ __device__ inline float3 operator*(float3 a, float s)  { return make_float3(a.x*s, a.y*s, a.z*s); }
 __host__ __device__ inline float  dot(float3 a, float3 b)       { return a.x*b.x + a.y*b.y + a.z*b.z; }
 __host__ __device__ inline float3 normalize(float3 a)           { return a * (1.0f / sqrtf(dot(a, a))); }
@@ -28,7 +30,8 @@ __host__ __device__ inline float3 normalize(float3 a)           { return a * (1.
 // Mass points as separate device arrays (structure-of-arrays)
 struct Masses {
     const float *x, *y, *z;   // positions
-    const float *k;           // strength of each mass
+    const float *k;           // [CHANGED] strength of each mass: k = 4GM/c^2 in scene units
+                              //           (bend = k / b radians). See k_from_mass() in physics.cuh
     int   n;                  // number of mass points
     float eps2;               // softening term, squared
 };
@@ -39,7 +42,7 @@ struct Params {
     float3 obs_pos;            // observer position
 
     float  z_lens;             // lens center along z
-    float  lens_half_extent;
+    float  lens_half_extent;   // [CHANGED] comment only: gravity is applied only for |z - z_lens| < this
     float  z_src;              // source plane position along z
 
     float  step;               // ray-march step length
@@ -50,7 +53,7 @@ struct Params {
     float  src_checker_size;
     #endif
 
-    float  lens_scale;         // multiplier on delta_v (1.0 = exact gravity.cpp behaviour)
+    //removed `float lens_scale;` -- masses now carry their real strength in k
 };
 
 struct Ray {

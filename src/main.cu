@@ -2,6 +2,7 @@
 #include "masses.cuh"
 #include "trace.cuh"
 #include "preview.cuh"
+#include "physics.cuh"   
 
 int main()
 {
@@ -11,14 +12,15 @@ int main()
     p.fov_y            = 0.5f;
     p.obs_pos          = make_float3(0.f, 0.f, 0.f);
     p.z_lens           = 50.f;
-    p.lens_half_extent = 10.f;
+    p.lens_half_extent = 40.f;   
+                                 
     p.z_src            = 100.f;
-    p.step             = 0.5f;
+    p.step             = 0.25f;  
     p.max_steps        = 1000;
     #if LENS_PREVIEW
     p.src_checker_size = 2.f;
     #endif
-    p.lens_scale       = 1e19f;
+   
 
     size_t n = (size_t)p.width * p.height;
 
