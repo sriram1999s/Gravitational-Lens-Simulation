@@ -1,2 +1,6 @@
 src/lens
+src/lens.exe
 src/output.*
+src/*.ppm
+__pycache__/
+*.pyc

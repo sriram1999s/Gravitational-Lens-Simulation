@@ -1,7 +1,7 @@
 NVCC  ?= nvcc
 FLAGS ?= -O2 -std=c++14
-SRCS   = main.cu trace.cu masses.cu
-HDRS   = common.cuh physics.cuh preview.cuh trace.cuh masses.cuh
+SRCS   = main.cu trace.cu masses.cu ply_loader.cpp
+HDRS   = common.cuh physics.cuh preview.cuh trace.cuh masses.cuh ply_loader.hpp
 
 lens: $(SRCS) $(HDRS)
 	$(NVCC) $(FLAGS) $(SRCS) -o lens
