@@ -4,3 +4,5 @@ src/output.*
 src/*.ppm
 __pycache__/
 *.pyc
+.venv/
+.vscode/

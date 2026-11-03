@@ -38,6 +38,7 @@ MB.lens = {
   eps: 0.02,
   checker: 2,
   showRing: true,
+  resView: 'lensed',    // result-panel view: 'lensed' | 'source' | 'mag'
   backend: 'unknown',   // 'ok' | 'nobin' | 'offline' | 'unknown'
   backendMsg: '',
   busy: false,
@@ -217,14 +218,29 @@ MB.showResultPanel = function (state) {
     const hasMap = !!MB.lens.lastMap;
     panel.innerHTML = head + `
       <div class="mb-result-body">
+        ${hasMap ? `<div class="mb-seg" id="mb-res-view">
+            <button data-view="lensed">Lensed</button>
+            <button data-view="source">Source plane</button>
+            <button data-view="mag">Magnification</button>
+          </div>` : ''}
         <div class="mb-result-imgwrap">
           ${hasMap ? '<canvas id="mb-res-img" class="mb-res-main"></canvas>'
                    : '<img id="mb-res-img" class="mb-res-main" alt="Lensed checkerboard source">'}
+          ${hasMap ? '<canvas id="mb-res-src" class="mb-res-main" hidden title="Click to move the source here"></canvas>' : ''}
           <canvas id="mb-res-overlay" class="mb-res-overlay"></canvas>
         </div>
+        ${hasMap ? '<p class="mb-hint" id="mb-res-caption"></p>' : ''}
         ${hasMap ? shadeControls() : '<p class="mb-hint">Rebuild the engine to enable colour patterns (needs --src-map).</p>'}
         <dl class="mb-stats" id="mb-res-stats"></dl>
       </div>`;
+
+    // The overlay is sized to the displayed image when drawn; redraw it whenever
+    // that size changes (enlarge, window resize, late layout) so it never goes stale.
+    if (window.ResizeObserver) {
+      if (panel._ro) panel._ro.disconnect();
+      panel._ro = new ResizeObserver(() => MB.drawOverlay());
+      panel._ro.observe(panel.querySelector('.mb-result-imgwrap'));
+    }
 
     if (hasMap) {
       bindShadeControls(panel);
@@ -240,7 +256,7 @@ MB.showResultPanel = function (state) {
   panel.querySelector('#mb-res-close').onclick = () => { panel.hidden = true; };
   panel.querySelector('#mb-res-size').onclick = () => {
     panel.classList.toggle('large');
-    MB.drawRingOverlay();
+    MB.drawOverlay();
   };
 };
 
@@ -291,25 +307,112 @@ function bindShadeControls(panel) {
   $('mb-sh-sy').onchange = e => { S.sy = parseFloat(e.target.value) || 0; MB.repaintLensed(); };
   $('mb-sh-reverse').onchange = e => { S.reverse = e.target.checked; MB.repaintLensed(); };
   $('mb-sh-grid').onchange = e => { S.grid = e.target.checked; MB.repaintLensed(); };
-  $('mb-res-ring').onchange = e => { MB.lens.showRing = e.target.checked; MB.drawRingOverlay(); };
+  $('mb-res-ring').onchange = e => { MB.lens.showRing = e.target.checked; MB.drawOverlay(); };
+
+  // View switch: lensed image / source plane / magnification
+  const segs = panel.querySelectorAll('#mb-res-view button');
+  segs.forEach(b => {
+    b.classList.toggle('active', b.dataset.view === MB.lens.resView);
+    b.onclick = () => {
+      MB.lens.resView = b.dataset.view;
+      segs.forEach(x => x.classList.toggle('active', x === b));
+      MB.repaintLensed();
+    };
+  });
+
+  // Click on a source-plane view → move the source pattern there
+  $('mb-res-src').onclick = e => {
+    const E = MB.sourceExtent(MB.lens.last.stats), rc = e.currentTarget.getBoundingClientRect();
+    S.sx = +((2 * (e.clientX - rc.left) / rc.width - 1) * E.hx).toPrecision(3);
+    S.sy = +((1 - 2 * (e.clientY - rc.top) / rc.height) * E.hy).toPrecision(3);
+    $('mb-sh-sx').value = S.sx; $('mb-sh-sy').value = S.sy;
+    MB.repaintLensed();
+  };
+
   $('mb-sh-save').onclick = () => {
-    const cv = $('mb-res-img');
+    const view = MB.lens.resView;
+    const cv = $(view === 'lensed' ? 'mb-res-img' : 'mb-res-src');
     cv.toBlob(b => {
       const a = document.createElement('a');
       a.href = URL.createObjectURL(b);
-      a.download = `lensed_${S.pattern}_${S.cmap}.png`;
+      a.download = view === 'mag' ? `magnification_${S.cmap}.png`
+                 : `${view === 'source' ? 'source' : 'lensed'}_${S.pattern}_${S.cmap}.png`;
       document.body.appendChild(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(a.href), 1000);
     });
   };
 }
 
+const VIEW_CAPTIONS = {
+  lensed: '',
+  source: 'Unlensed source plane. Orange: field of view without lensing. ' +
+          'White +: source centre. Blue +: lens centre seen on the source plane. Click to move the source.',
+  mag:    'Magnification μ (rays per area vs. no lens), log scale 0.1× (low end of colormap) to 10× (high end). ' +
+          'Black: no rays. Bright curves are caustics; a source placed on one gives arcs or rings. Click to move the source.',
+};
+
+/** Repaint whichever result view is selected. */
 MB.repaintLensed = function () {
   const cv = document.getElementById('mb-res-img');
+  const sv = document.getElementById('mb-res-src');
   const res = MB.lens.last;
   if (!cv || !res || !MB.lens.lastMap || cv.tagName !== 'CANVAS') return;
-  MB.paintLensed(cv, MB.lens.lastMap, res.stats.width, res.stats.height);
-  MB.drawRingOverlay();
+  const st = res.stats, view = sv ? MB.lens.resView : 'lensed';
+
+  cv.hidden = view !== 'lensed';
+  if (sv) sv.hidden = view === 'lensed';
+  const cap = document.getElementById('mb-res-caption');
+  if (cap) { cap.textContent = VIEW_CAPTIONS[view]; cap.hidden = !VIEW_CAPTIONS[view]; }
+
+  if (view === 'lensed') MB.paintLensed(cv, MB.lens.lastMap, st.width, st.height);
+  else if (view === 'source') MB.paintSource(sv, st, st.width, st.height);
+  // half resolution: ~6 rays per footprint cell, enough to see caustics without much noise
+  else MB.paintMagnification(sv, MB.lens.lastMap, st, Math.max(32, st.width >> 1), Math.max(24, st.height >> 1));
+  MB.drawOverlay();
+};
+
+/** Overlay for the current view. */
+MB.drawOverlay = function () {
+  if (MB.lens.resView === 'lensed' || !document.getElementById('mb-res-src')) MB.drawRingOverlay();
+  else MB.drawSourceOverlay();
+};
+
+/**
+ * Overlay for the source-plane views: the unlensed footprint, the source centre,
+ * and the lens centre projected onto the source plane (straight line from the observer).
+ */
+MB.drawSourceOverlay = function () {
+  const sv = document.getElementById('mb-res-src');
+  const ov = document.getElementById('mb-res-overlay');
+  const res = MB.lens.last;
+  if (!sv || !ov || !res) return;
+  const s = res.stats || {}, E = MB.sourceExtent(s);
+  const W = sv.clientWidth, H = sv.clientHeight, dpr = window.devicePixelRatio || 1;
+  ov.width = W * dpr; ov.height = H * dpr;
+  ov.style.width = W + 'px'; ov.style.height = H + 'px';
+  const g = ov.getContext('2d');
+  g.setTransform(dpr, 0, 0, dpr, 0, 0);
+  g.clearRect(0, 0, W, H);
+  const P = (x, y) => MB.srcToPx(E, W, H, x, y);
+
+  // footprint of the unlensed field of view
+  const [x0, y0] = P(-E.fx, E.fy), [x1, y1] = P(E.fx, -E.fy);
+  g.globalAlpha = 0.8; g.lineWidth = 1.5;
+  g.strokeStyle = '#ffb347'; g.setLineDash([6, 5]);
+  g.strokeRect(x0, y0, x1 - x0, y1 - y0);
+  g.setLineDash([]);
+
+  const cross = (x, y, color, r = 6) => {
+    const [px, py] = P(x, y);
+    g.strokeStyle = color; g.beginPath();
+    g.moveTo(px - r, py); g.lineTo(px + r, py); g.moveTo(px, py - r); g.lineTo(px, py + r);
+    g.stroke();
+  };
+  if (s.centroid && s.centroid[2] > 0) {
+    const [cx, cy, cz] = s.centroid;            // engine coords (camera frame, z shifted)
+    cross(cx * s.z_src / cz, cy * s.z_src / cz, '#6ec1e4', 8);
+  }
+  cross(MB.shade.sx, MB.shade.sy, '#ffffff');
 };
 
 function fillStats(panel, s) {

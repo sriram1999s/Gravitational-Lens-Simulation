@@ -58,10 +58,11 @@ MB.decodeSrcMap = function (b64) {
 };
 
 /**
- * Paint the lensed image into `canvas` (sized to the render resolution).
- * map: Float32Array of 2·W·H values (x, y per pixel, row-major from top-left).
+ * Shader for the current pattern settings: f(x, y, out) writes r, g, b (0..255)
+ * for source-plane point (x, y) into out[0..2]. NaN (ray lost) gives black.
+ * Shared by the lensed image and the source-plane view, so both always agree.
  */
-MB.paintLensed = function (canvas, map, W, H) {
+MB.makeShader = function () {
   const S = MB.shade;
   const lut = MB.COLORMAPS[S.cmap] || MB.COLORMAPS.viridis;
   const size = Math.max(1e-6, MB.shadeSize());
@@ -70,15 +71,8 @@ MB.paintLensed = function (canvas, map, W, H) {
   const TWO_PI = 2 * Math.PI;
   const gridW = 0.06;   // grid line width as a fraction of the cell
 
-  canvas.width = W; canvas.height = H;
-  const g = canvas.getContext('2d');
-  const img = g.createImageData(W, H);
-  const px = img.data;
-
-  for (let i = 0, n = W * H; i < n; i++) {
-    const x = map[2 * i], y = map[2 * i + 1];
-    const o = 4 * i;
-    if (x !== x) { px[o] = px[o + 1] = px[o + 2] = 0; px[o + 3] = 255; continue; }   // NaN: ray lost
+  return function (x, y, out) {
+    if (x !== x) { out[0] = out[1] = out[2] = 0; return; }   // NaN: ray lost
 
     const dx = x - sx, dy = y - sy;
     let t;
@@ -106,7 +100,98 @@ MB.paintLensed = function (canvas, map, W, H) {
       const fx = x / size - Math.floor(x / size), fy = y / size - Math.floor(y / size);
       if (fx < gridW || fy < gridW) { r = (r + 255) >> 1; gg = (gg + 255) >> 1; b = (b + 255) >> 1; }
     }
-    px[o] = r; px[o + 1] = gg; px[o + 2] = b; px[o + 3] = 255;
+    out[0] = r; out[1] = gg; out[2] = b;
+  };
+};
+
+/**
+ * Paint the lensed image into `canvas` (sized to the render resolution).
+ * map: Float32Array of 2·W·H values (x, y per pixel, row-major from top-left).
+ */
+MB.paintLensed = function (canvas, map, W, H) {
+  const shade = MB.makeShader(), rgb = [0, 0, 0];
+  canvas.width = W; canvas.height = H;
+  const g = canvas.getContext('2d');
+  const img = g.createImageData(W, H);
+  const px = img.data;
+  for (let i = 0, n = W * H; i < n; i++) {
+    shade(map[2 * i], map[2 * i + 1], rgb);
+    const o = 4 * i;
+    px[o] = rgb[0]; px[o + 1] = rgb[1]; px[o + 2] = rgb[2]; px[o + 3] = 255;
+  }
+  g.putImageData(img, 0, 0);
+};
+
+/* ── Source-plane views ─────────────────────────────────────── */
+
+/**
+ * Source-plane window in scene units. (fx, fy) is the half-size of the
+ * unlensed field of view at z_src (the "footprint"); (hx, hy) adds a margin
+ * so rays bent outward still show. Orientation matches trace_kernel and the
+ * lensed image: +x to the right, +y up.
+ */
+MB.sourceExtent = function (st, margin = 1.25) {
+  const fy = (st.z_src || 100) * Math.tan(0.5 * (st.fov_y || 0.4));
+  const fx = fy * ((st.width || 4) / (st.height || 3));
+  return { hx: fx * margin, hy: fy * margin, fx, fy };
+};
+
+/** Canvas pixel (i, j) centre → source-plane (x, y), and back. */
+MB.srcToPx = (E, Wc, Hc, x, y) => [(x / E.hx + 1) * 0.5 * Wc, (1 - y / E.hy) * 0.5 * Hc];
+
+/** The unlensed source pattern, sampled on a Wc × Hc grid over the source window. */
+MB.paintSource = function (canvas, st, Wc, Hc) {
+  const E = MB.sourceExtent(st), shade = MB.makeShader(), rgb = [0, 0, 0];
+  canvas.width = Wc; canvas.height = Hc;
+  const g = canvas.getContext('2d');
+  const img = g.createImageData(Wc, Hc);
+  const px = img.data;
+  for (let j = 0; j < Hc; j++) {
+    const y = (1 - 2 * (j + 0.5) / Hc) * E.hy;
+    for (let i = 0; i < Wc; i++) {
+      const x = (2 * (i + 0.5) / Wc - 1) * E.hx;
+      shade(x, y, rgb);
+      const o = 4 * (j * Wc + i);
+      px[o] = rgb[0]; px[o + 1] = rgb[1]; px[o + 2] = rgb[2]; px[o + 3] = 255;
+    }
+  }
+  g.putImageData(img, 0, 0);
+};
+
+/**
+ * Magnification map. Every traced ray is dropped into the source cell it hit.
+ * With no lens the rays would spread evenly over the footprint, so
+ *   μ(cell) = count / expected,   expected = nRays / cellsInFootprint.
+ * Painted as log10 μ clamped to [-1, 1] (0.1× … 10×) through the colormap;
+ * cells no ray reached are black. Bright curves are caustics.
+ */
+MB.paintMagnification = function (canvas, map, st, Wc, Hc) {
+  const E = MB.sourceExtent(st);
+  const counts = new Float32Array(Wc * Hc);
+  const nRays = map.length / 2;
+  for (let s = 0; s < nRays; s++) {
+    const x = map[2 * s], y = map[2 * s + 1];
+    if (x !== x) continue;
+    const i = Math.floor((x / E.hx + 1) * 0.5 * Wc);
+    const j = Math.floor((1 - y / E.hy) * 0.5 * Hc);
+    if (i >= 0 && i < Wc && j >= 0 && j < Hc) counts[j * Wc + i]++;
+  }
+  const expected = nRays / (Wc * Hc * (E.fx / E.hx) * (E.fy / E.hy));
+
+  const S = MB.shade;
+  const lut = MB.COLORMAPS[S.cmap] || MB.COLORMAPS.viridis;
+  canvas.width = Wc; canvas.height = Hc;
+  const g = canvas.getContext('2d');
+  const img = g.createImageData(Wc, Hc);
+  const px = img.data;
+  for (let c = 0; c < Wc * Hc; c++) {
+    const o = 4 * c;
+    px[o + 3] = 255;
+    if (!counts[c]) { px[o] = px[o + 1] = px[o + 2] = 0; continue; }
+    let t = Math.max(0, Math.min(1, (Math.log10(counts[c] / expected) + 1) / 2));
+    if (S.reverse) t = 1 - t;
+    const k = 3 * Math.round(t * 255);
+    px[o] = lut[k]; px[o + 1] = lut[k + 1]; px[o + 2] = lut[k + 2];
   }
   g.putImageData(img, 0, 0);
 };
