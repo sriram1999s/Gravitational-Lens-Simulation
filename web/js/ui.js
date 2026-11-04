@@ -84,6 +84,7 @@ function renderLensSection() {
   }
 
   h += '<button class="mb-btn mb-btn-sm" id="mb-lens-camview" title="Look at the masses from where the 3D camera is">Use current 3D view direction</button>';
+  h += `<label class="mb-check"><input type="checkbox" id="mb-lens-src3d" ${L.showSrc3D !== false ? 'checked' : ''}>Show source pattern on the 3D source plane</label>`;
 
   h += '<div class="mb-param"><label class="mb-label">Resolution</label>';
   h += '<select class="mb-select" id="mb-lens-res">';
@@ -128,6 +129,8 @@ function bindLensEvents() {
   if (btn) btn.addEventListener('click', () => MB.renderLens());
   const cam = document.getElementById('mb-lens-camview');
   if (cam) cam.addEventListener('click', () => MB.useCameraView());
+  const s3 = document.getElementById('mb-lens-src3d');
+  if (s3) s3.addEventListener('change', e => { MB.lens.showSrc3D = e.target.checked; MB.renderUI(); });
 }
 
 function renderCard(comp, idx) {

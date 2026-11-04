@@ -366,6 +366,16 @@ body {
 .mb-result-imgwrap { position: relative; line-height: 0; }
 .mb-res-main { display: block; width: 100%; height: auto; image-rendering: pixelated; border-radius: 4px; }
 .mb-res-overlay { position: absolute; inset: 0; pointer-events: none; }
+#mb-res-src { cursor: crosshair; }
+
+/* Result view switch (Lensed / Source plane / Magnification) */
+.mb-seg { display: flex; gap: 2px; background: var(--bg-input); border: 1px solid var(--border); border-radius: var(--radius); padding: 2px; }
+.mb-seg button {
+  flex: 1; padding: 4px 6px; font-size: 11px; font-family: inherit;
+  background: transparent; color: var(--fg-dim); border: 0; border-radius: 4px; cursor: pointer;
+}
+.mb-seg button:hover { color: var(--fg); }
+.mb-seg button.active { background: var(--bg-card); color: var(--fg-bright); box-shadow: inset 0 0 0 1px var(--accent); }
 .mb-check { display: flex; gap: 6px; align-items: center; font-size: 11px; color: var(--fg-dim); cursor: pointer; }
 .mb-stats { display: grid; grid-template-columns: auto 1fr; gap: 2px 12px; font-size: 11px; }
 .mb-stats dt { color: var(--fg-dim); }
