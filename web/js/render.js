@@ -39,6 +39,7 @@ MB.lens = {
   checker: 2,
   showRing: true,
   resView: 'lensed',    // result-panel view: 'lensed' | 'source' | 'mag'
+  showSrc3D: true,      // paint the source pattern inside the 3D source-plane frame
   backend: 'unknown',   // 'ok' | 'nobin' | 'offline' | 'unknown'
   backendMsg: '',
   busy: false,
@@ -368,7 +369,7 @@ MB.repaintLensed = function () {
   else if (view === 'source') MB.paintSource(sv, st, st.width, st.height);
   // half resolution: ~6 rays per footprint cell, enough to see caustics without much noise
   else MB.paintMagnification(sv, MB.lens.lastMap, st, Math.max(32, st.width >> 1), Math.max(24, st.height >> 1));
-  MB.drawOverlay();
+  MB.drawOverlay();  if (MB.updateSourceTexture) MB.updateSourceTexture();   // keep the 3D frame in step with the pattern
 };
 
 /** Overlay for the current view. */

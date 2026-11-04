@@ -139,9 +139,12 @@ MB.sourceExtent = function (st, margin = 1.25) {
 /** Canvas pixel (i, j) centre → source-plane (x, y), and back. */
 MB.srcToPx = (E, Wc, Hc, x, y) => [(x / E.hx + 1) * 0.5 * Wc, (1 - y / E.hy) * 0.5 * Hc];
 
-/** The unlensed source pattern, sampled on a Wc × Hc grid over the source window. */
-MB.paintSource = function (canvas, st, Wc, Hc) {
-  const E = MB.sourceExtent(st), shade = MB.makeShader(), rgb = [0, 0, 0];
+/**
+ * The unlensed source pattern, sampled on a Wc × Hc grid over the source window.
+ * margin = 1 paints exactly the footprint (used for the 3D source-plane frame).
+ */
+MB.paintSource = function (canvas, st, Wc, Hc, margin = 1.25) {
+  const E = MB.sourceExtent(st, margin), shade = MB.makeShader(), rgb = [0, 0, 0];
   canvas.width = Wc; canvas.height = Hc;
   const g = canvas.getContext('2d');
   const img = g.createImageData(Wc, Hc);

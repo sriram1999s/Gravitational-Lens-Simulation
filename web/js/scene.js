@@ -36,6 +36,26 @@ MB.initScene = function (canvas) {
   const lineMat = (color, opacity) =>
     new THREE.LineBasicMaterial({ color, transparent: true, opacity });
 
+  // One canvas + texture for the source pattern, reused across geometry rebuilds
+  // (the rebuild disposes materials, not this texture).
+  let srcCanvas = null, srcTex = null;
+  function sourceTexture() {
+    if (!srcTex) {
+      srcCanvas = document.createElement('canvas');
+      srcTex = new THREE.CanvasTexture(srcCanvas);
+    }
+    return srcTex;
+  }
+
+  /** Repaint the 3D source-plane texture from the current pattern settings. */
+  MB.updateSourceTexture = function () {
+    if (!srcTex || !MB.paintSource || MB.lens.showSrc3D === false) return;
+    const L = MB.lens, [W, H] = MB.RESOLUTIONS[L.res];
+    const st = { z_src: L.zSrc, fov_y: L.fov, width: W, height: H };
+    MB.paintSource(srcCanvas, st, 512, Math.round(512 * H / W), 1);
+    srcTex.needsUpdate = true;
+  };
+
   MB.updateGeometry = function () {
     if (!MB.lens) return;
     while (geo.children.length) {
@@ -63,6 +83,21 @@ MB.initScene = function (canvas) {
     const fr = [];
     for (const c of corners) fr.push(V(0, 0, zObs), c);
     geo.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(fr), lineMat(0x6ec1e4, 0.18)));
+
+    // The source pattern itself, painted inside the orange frame.
+    // `geo` is rotated with -r as its x axis (see below), so a point at engine
+    // x lands at local -x. Flip the plane in x to put the image the right way
+    // round: seen from behind the observer it matches the "Source plane" view.
+    if (L.showSrc3D !== false && MB.paintSource) {
+      const plane = new THREE.Mesh(
+        new THREE.PlaneGeometry(2 * sx, 2 * sy),
+        new THREE.MeshBasicMaterial({ map: sourceTexture(), side: THREE.DoubleSide,
+                                      transparent: true, opacity: 0.9, depthWrite: false }));
+      plane.position.set(0, 0, zSrc);
+      plane.scale.x = -1;
+      geo.add(plane);
+      MB.updateSourceTexture();
+    }
 
     // lens plane footprint (where the builder's z = 0 sits)
     rect(0, L.zLens, 0x6ec1e4, 0.35);
