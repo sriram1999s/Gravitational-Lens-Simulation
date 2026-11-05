@@ -367,6 +367,10 @@ body {
 .mb-res-main { display: block; width: 100%; height: auto; image-rendering: pixelated; border-radius: 4px; }
 .mb-res-overlay { position: absolute; inset: 0; pointer-events: none; }
 #mb-res-src { cursor: crosshair; }
+.mb-result-imgwrap.mb-drop { outline: 2px dashed var(--accent); outline-offset: 2px; }
+.mb-file { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.mb-file .mb-btn { cursor: pointer; }
+.mb-file-name { font-size: 11px; color: var(--fg-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 180px; }
 
 /* Result view switch (Lensed / Source plane / Magnification) */
 .mb-seg { display: flex; gap: 2px; background: var(--bg-input); border: 1px solid var(--border); border-radius: var(--radius); padding: 2px; }
