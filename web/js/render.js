@@ -270,8 +270,16 @@ function shadeControls() {
   return `
     <div class="mb-shade">
       <label class="mb-shade-row"><span>Source</span><select class="mb-select" id="mb-sh-pattern">${pat}</select></label>
-      <label class="mb-shade-row"><span>Colormap</span><select class="mb-select" id="mb-sh-cmap">${maps}</select></label>
-      <div class="mb-cmap-swatch" id="mb-sh-swatch" style="background:${MB.cmapGradient(S.cmap)}"></div>
+      <div class="mb-shade-row" id="mb-sh-file-row">
+        <span>Image</span>
+        <span class="mb-file">
+          <label class="mb-btn mb-btn-sm">Choose…<input type="file" accept="image/*" id="mb-sh-file" hidden></label>
+          <span class="mb-file-name" id="mb-sh-file-name">${S.image ? esc(S.image.name) : 'none (or drop one on the image)'}</span>
+        </span></div>
+      <div id="mb-sh-cmap-row" class="mb-shade">
+        <label class="mb-shade-row"><span>Colormap</span><select class="mb-select" id="mb-sh-cmap">${maps}</select></label>
+        <div class="mb-cmap-swatch" id="mb-sh-swatch" style="background:${MB.cmapGradient(S.cmap)}"></div>
+      </div>
       <label class="mb-shade-row"><span id="mb-sh-size-label">${MB.PATTERNS[S.pattern].sizeLabel}</span>
         <input type="number" class="mb-num" id="mb-sh-size" min="0.001" step="0.1" value="${MB.shadeSize()}"></label>
       <label class="mb-shade-row"><span>Source centre x, y</span>
@@ -290,12 +298,43 @@ function shadeControls() {
 
 function bindShadeControls(panel) {
   const S = MB.shade, $ = id => panel.querySelector('#' + id);
+
+  // Image pattern: show the file picker; a photo has its own colours, so the
+  // colormap is only shown when the magnification view (which uses it) is open.
+  const syncRows = () => {
+    const img = S.pattern === 'image';
+    $('mb-sh-file-row').hidden = !img;
+    $('mb-sh-cmap-row').hidden = img && MB.lens.resView !== 'mag';
+  };
+  syncRows();
+  const useImage = async file => {
+    if (!file || !/^image\//.test(file.type)) { MB.toast && MB.toast('Not an image file'); return; }
+    try { await MB.loadSourceImage(file); }
+    catch (err) { MB.toast && MB.toast('Could not read that image'); return; }
+    S.pattern = 'image'; S.size = null;                     // auto-fit to the field of view
+    $('mb-sh-pattern').value = 'image';
+    $('mb-sh-size-label').textContent = MB.PATTERNS.image.sizeLabel;
+    $('mb-sh-size').value = MB.shadeSize();
+    $('mb-sh-file-name').textContent = S.image.name;
+    syncRows();
+    MB.repaintLensed();
+  };
+  $('mb-sh-file').onchange = e => useImage(e.target.files[0]);
+  const wrap = panel.querySelector('.mb-result-imgwrap');
+  wrap.addEventListener('dragover', e => { e.preventDefault(); wrap.classList.add('mb-drop'); });
+  wrap.addEventListener('dragleave', () => wrap.classList.remove('mb-drop'));
+  wrap.addEventListener('drop', e => {
+    e.preventDefault(); wrap.classList.remove('mb-drop');
+    useImage(e.dataTransfer.files && e.dataTransfer.files[0]);
+  });
+
   $('mb-sh-pattern').onchange = e => {
     S.pattern = e.target.value; S.size = null;            // back to the automatic size
     $('mb-sh-size-label').textContent = MB.PATTERNS[S.pattern].sizeLabel;
     $('mb-sh-size').value = MB.shadeSize();
     if (S.pattern === 'rings' || S.pattern === 'angle') { S.cmap = 'twilight'; $('mb-sh-cmap').value = 'twilight'; }
     $('mb-sh-swatch').style.background = MB.cmapGradient(S.cmap);
+    syncRows();
     MB.repaintLensed();
   };
   $('mb-sh-cmap').onchange = e => {
@@ -317,6 +356,7 @@ function bindShadeControls(panel) {
     b.onclick = () => {
       MB.lens.resView = b.dataset.view;
       segs.forEach(x => x.classList.toggle('active', x === b));
+      syncRows();
       MB.repaintLensed();
     };
   });
@@ -337,7 +377,8 @@ function bindShadeControls(panel) {
       const a = document.createElement('a');
       a.href = URL.createObjectURL(b);
       a.download = view === 'mag' ? `magnification_${S.cmap}.png`
-                 : `${view === 'source' ? 'source' : 'lensed'}_${S.pattern}_${S.cmap}.png`;
+                 : `${view === 'source' ? 'source' : 'lensed'}_` +
+                   (S.pattern === 'image' && S.image ? `image_${S.image.name.replace(/\.[^.]*$/, '')}` : `${S.pattern}_${S.cmap}`) + '.png';
       document.body.appendChild(a); a.click(); a.remove();
       setTimeout(() => URL.revokeObjectURL(a.href), 1000);
     });
