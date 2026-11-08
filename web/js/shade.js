@@ -14,6 +14,7 @@ MB.PATTERNS = {
   rings:   { label: 'Concentric rings',  sizeLabel: 'Ring spacing' },
   angle:   { label: 'Angle wheel',       sizeLabel: 'Band spacing' },
   checker: { label: 'Checkerboard',      sizeLabel: 'Square size' },
+  image:   { label: 'Uploaded image',    sizeLabel: 'Image width' },
 };
 
 MB.shade = {
@@ -23,6 +24,27 @@ MB.shade = {
   size: null,        // null = automatic from the render's geometry
   sx: 0, sy: 0,      // pattern centre on the source plane
   grid: false,
+  image: null,       // uploaded source picture: { w, h, data (RGBA), name }
+};
+
+/** Longest side an uploaded image is kept at (bounds memory and shading time). */
+MB.SOURCE_IMAGE_MAX = 2048;
+
+/**
+ * Decode an image file into RGBA pixels and make it the source picture.
+ * Large images are scaled down so the longer side is at most SOURCE_IMAGE_MAX.
+ */
+MB.loadSourceImage = async function (file) {
+  const bmp = await createImageBitmap(file);
+  const k = Math.min(1, MB.SOURCE_IMAGE_MAX / Math.max(bmp.width, bmp.height));
+  const w = Math.max(1, Math.round(bmp.width * k)), h = Math.max(1, Math.round(bmp.height * k));
+  const cv = document.createElement('canvas');
+  cv.width = w; cv.height = h;
+  const g = cv.getContext('2d');
+  g.drawImage(bmp, 0, 0, w, h);
+  if (bmp.close) bmp.close();
+  MB.shade.image = { w, h, data: g.getImageData(0, 0, w, h).data, name: file.name || 'image' };
+  return MB.shade.image;
 };
 
 /** Half-height of the field of view, measured on the source plane. */
@@ -39,6 +61,8 @@ MB.autoShadeSize = function (pattern, st) {
     case 'radial':  return +R.toPrecision(2);
     case 'rings':   return +(R / 8).toPrecision(2);
     case 'angle':   return +(R / 6).toPrecision(2);
+    // fill the unlensed field of view: image width = footprint width
+    case 'image':   return +(2 * R * ((st.width || 4) / (st.height || 3))).toPrecision(3);
     default:        return st.checker || 2;
   }
 };
@@ -70,6 +94,8 @@ MB.makeShader = function () {
   const inv2s2 = 1 / (2 * size * size);
   const TWO_PI = 2 * Math.PI;
   const gridW = 0.06;   // grid line width as a fraction of the cell
+
+  if (S.pattern === 'image') return makeImageShader(S, size, gridW);
 
   return function (x, y, out) {
     if (x !== x) { out[0] = out[1] = out[2] = 0; return; }   // NaN: ray lost
@@ -103,6 +129,49 @@ MB.makeShader = function () {
     out[0] = r; out[1] = gg; out[2] = b;
   };
 };
+
+/**
+ * Shader for an uploaded picture. The image is centred at (sx, sy) and is
+ * `size` scene units wide (height keeps its aspect). Row 0 of the image is its
+ * top edge (+y), so it appears upright, matching the engine's +y-up frame.
+ * Bilinear sampling; outside the image is black (empty sky).
+ *
+ * Physics: lensing is achromatic and conserves surface brightness, so the
+ * lensed pixel simply takes the colour of the source point its ray hit.
+ */
+function makeImageShader(S, size, gridW) {
+  const img = S.image;
+  if (!img) return (x, y, out) => { out[0] = out[1] = out[2] = 0; };   // nothing uploaded yet
+  const { w, h, data } = img;
+  const halfW = size / 2, halfH = size * h / w / 2;
+  const sx = S.sx, sy = S.sy;
+  const cell = size / 10;                          // grid: 10 cells across the image
+
+  return function (x, y, out) {
+    if (x !== x) { out[0] = out[1] = out[2] = 0; return; }        // NaN: ray lost
+    const dx = x - sx, dy = y - sy;
+    if (dx < -halfW || dx > halfW || dy < -halfH || dy > halfH) { out[0] = out[1] = out[2] = 0; return; }
+
+    // image-pixel coordinates (centre of pixel i is at i + 0.5)
+    const u = (dx / halfW + 1) * 0.5 * w - 0.5;
+    const v = (1 - dy / halfH) * 0.5 * h - 0.5;
+    const i0 = Math.max(0, Math.min(w - 1, Math.floor(u))), j0 = Math.max(0, Math.min(h - 1, Math.floor(v)));
+    const i1 = Math.min(w - 1, i0 + 1), j1 = Math.min(h - 1, j0 + 1);
+    const fu = Math.max(0, Math.min(1, u - i0)), fv = Math.max(0, Math.min(1, v - j0));
+    const a = 4 * (j0 * w + i0), b = 4 * (j0 * w + i1), c = 4 * (j1 * w + i0), d = 4 * (j1 * w + i1);
+    for (let ch = 0; ch < 3; ch++) {
+      const top = data[a + ch] + (data[b + ch] - data[a + ch]) * fu;
+      const bot = data[c + ch] + (data[d + ch] - data[c + ch]) * fu;
+      let val = top + (bot - top) * fv;
+      if (S.reverse) val = 255 - val;
+      out[ch] = val;
+    }
+    if (S.grid) {
+      const fx = dx / cell - Math.floor(dx / cell), fy = dy / cell - Math.floor(dy / cell);
+      if (fx < gridW || fy < gridW) for (let ch = 0; ch < 3; ch++) out[ch] = (out[ch] + 255) / 2;
+    }
+  };
+}
 
 /**
  * Paint the lensed image into `canvas` (sized to the render resolution).
