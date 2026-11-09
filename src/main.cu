@@ -32,6 +32,7 @@ static void usage()
         "  --k-point K       per-point strength (overrides --k-total)\n"
         "  --width W         image width  (default 1024)\n"
         "  --height H        image height (default 768)\n"
+        "  --ss N            super-sampling: N x N rays per pixel, colours averaged (default 1, max 8)\n"
         "  --fov F           vertical field of view, radians (default 0.5)\n"
         "  --z-lens Z        lens centre along z (default 50)\n"
         "  --z-src Z         source plane along z (default 100)\n"
@@ -41,8 +42,9 @@ static void usage()
         "  --checker C       source checkerboard size (default 2)\n"
         "  --out FILE        output image (default out.ppm)\n"
         "  --src-map FILE    also write where each pixel's ray hits the source plane:\n"
-        "                    width*height pairs of little-endian float32 (x, y), row-major\n"
-        "                    from the top-left pixel; NaN = ray never reached the plane\n");
+        "                    width*height*N*N pairs of little-endian float32 (x, y). Pixel-major,\n"
+        "                    row-major from the top-left pixel; each pixel holds its N*N sub-samples\n"
+        "                    in sub-pixel row-major order. NaN = ray never reached the plane\n");
 }
 
 int main(int argc, char** argv)
@@ -50,6 +52,7 @@ int main(int argc, char** argv)
     Params p;
     p.width            = 1024;
     p.height           = 768;
+    p.ss               = 1;
     p.fov_y            = 0.5f;
     p.obs_pos          = make_float3(0.f, 0.f, 0.f);
     p.z_lens           = 50.f;
@@ -77,6 +80,7 @@ int main(int argc, char** argv)
         else if (a == "--k-point")  k_point  = (float)atof(next());
         else if (a == "--width")    p.width  = atoi(next());
         else if (a == "--height")   p.height = atoi(next());
+        else if (a == "--ss")       p.ss     = atoi(next());
         else if (a == "--fov")      p.fov_y  = (float)atof(next());
         else if (a == "--z-lens")   p.z_lens = (float)atof(next());
         else if (a == "--z-src")    p.z_src  = (float)atof(next());
@@ -93,6 +97,10 @@ int main(int argc, char** argv)
     }
     if (p.width <= 0 || p.height <= 0 || p.step <= 0.f || p.z_src <= p.obs_pos.z) {
         fprintf(stderr, "invalid width/height/step/z-src\n");
+        return 2;
+    }
+    if (p.ss < 1 || p.ss > 8) {
+        fprintf(stderr, "--ss must be between 1 and 8\n");
         return 2;
     }
 
@@ -137,14 +145,16 @@ int main(int argc, char** argv)
     double D_l = cz - p.obs_pos.z, D_s = p.z_src - p.obs_pos.z, D_ls = p.z_src - cz;
     double theta_E = (D_l > 0 && D_ls > 0) ? sqrt(k_total * D_ls / (D_l * D_s)) : 0.0;
 
-    size_t n = (size_t)p.width * p.height;
+    size_t n  = (size_t)p.width * p.height;          // pixels
+    size_t nn = (size_t)p.ss * p.ss;                 // rays per pixel
+    size_t ns = n * nn;                              // rays (= src-map entries)
 
     Masses m = upload_masses(hm, eps * eps);
     if (!verify_masses(m, hm)) return 1;
 
     float2* d_src = nullptr;
     uchar4* d_img = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_src, n * sizeof(float2)));
+    CUDA_CHECK(cudaMalloc(&d_src, ns * sizeof(float2)));
 #if LENS_PREVIEW
     CUDA_CHECK(cudaMalloc(&d_img, n * sizeof(uchar4)));
 #endif
@@ -154,20 +164,21 @@ int main(int argc, char** argv)
     auto t1 = std::chrono::high_resolution_clock::now();
     double kernel_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-    float2* h_src = (float2*)malloc(n * sizeof(float2));
-    CUDA_CHECK(cudaMemcpy(h_src, d_src, n * sizeof(float2), cudaMemcpyDeviceToHost));
+    float2* h_src = (float2*)malloc(ns * sizeof(float2));
+    if (!h_src) { fprintf(stderr, "out of host memory for %zu rays\n", ns); return 1; }
+    CUDA_CHECK(cudaMemcpy(h_src, d_src, ns * sizeof(float2), cudaMemcpyDeviceToHost));
 
-    size_t hits = 0;
-    for (size_t i = 0; i < n; ++i) if (h_src[i].x == h_src[i].x) ++hits;   // NaN = miss
+    size_t hits = 0;   // rays that reached the source plane
+    for (size_t i = 0; i < ns; ++i) if (h_src[i].x == h_src[i].x) ++hits;   // NaN = miss
 
     if (!src_map_path.empty()) {
         FILE* f = fopen(src_map_path.c_str(), "wb");
         if (!f) { perror("src-map"); return 1; }
-        fwrite(h_src, sizeof(float2), n, f);   // float2 = {x, y}, packed, little-endian on x86
+        fwrite(h_src, sizeof(float2), ns, f);   // float2 = {x, y}, packed, little-endian on x86
         fclose(f);
     }
 
-    float2 c = h_src[(p.height / 2) * p.width + (p.width / 2)];
+    float2 c = h_src[((size_t)(p.height / 2) * p.width + (p.width / 2)) * nn];   // its first sub-sample
     printf("center pixel hits source plane at (%f, %f)\n", c.x, c.y);
 
 #if LENS_PREVIEW
@@ -181,10 +192,10 @@ int main(int argc, char** argv)
     // machine-readable summary (last line)
     printf("{\"n_masses\": %d, \"k_total\": %g, \"k_point\": %g, \"width\": %d, \"height\": %d, "
            "\"fov_y\": %g, \"z_lens\": %g, \"z_src\": %g, \"slab\": %g, \"step\": %g, \"eps\": %g, "
-           "\"centroid\": [%g, %g, %g], \"theta_E\": %g, \"hits\": %zu, \"pixels\": %zu, "
+           "\"centroid\": [%g, %g, %g], \"theta_E\": %g, \"ss\": %d, \"hits\": %zu, \"rays\": %zu, \"pixels\": %zu, "
            "\"kernel_ms\": %.3f}\n",
            hm.size(), k_total, hm.k[0], p.width, p.height, p.fov_y, p.z_lens, p.z_src,
-           p.lens_half_extent, p.step, eps, cx, cy, cz, theta_E, hits, n, kernel_ms);
+           p.lens_half_extent, p.step, eps, cx, cy, cz, theta_E, p.ss, hits, ns, n, kernel_ms);
 
     free(h_src);
     CUDA_CHECK(cudaFree(d_src));
