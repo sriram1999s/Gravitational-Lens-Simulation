@@ -1,6 +1,7 @@
 #include <chrono>
 #include <cstring>
 #include <string>
+#include <omp.h>
 
 #include "common.cuh"
 #include "masses.cuh"
@@ -149,24 +150,46 @@ int main(int argc, char** argv)
     size_t nn = (size_t)p.ss * p.ss;                 // rays per pixel
     size_t ns = n * nn;                              // rays (= src-map entries)
 
-    Masses m = upload_masses(hm, eps * eps);
-    if (!verify_masses(m, hm)) return 1;
-
-    float2* d_src = nullptr;
-    uchar4* d_img = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_src, ns * sizeof(float2)));
-#if LENS_PREVIEW
-    CUDA_CHECK(cudaMalloc(&d_img, n * sizeof(uchar4)));
-#endif
-
-    auto t0 = std::chrono::high_resolution_clock::now();
-    launch_trace(p, m, d_src, d_img);          // synchronises before returning
-    auto t1 = std::chrono::high_resolution_clock::now();
-    double kernel_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-
+    // get number of GPUs
+    int ndev; CUDA_CHECK(cudaGetDeviceCount(&ndev));
+    
     float2* h_src = (float2*)malloc(ns * sizeof(float2));
     if (!h_src) { fprintf(stderr, "out of host memory for %zu rays\n", ns); return 1; }
-    CUDA_CHECK(cudaMemcpy(h_src, d_src, ns * sizeof(float2), cudaMemcpyDeviceToHost));
+#if LENS_PREVIEW
+    uchar4* h_img = (uchar4*)malloc(n * sizeof(uchar4));
+#endif
+    // auto t0 = std::chrono::high_resolution_clock::now();
+    double kernel_ms = 0.0;
+    #pragma omp parallel num_threads(ndev) reduction(max:kernel_ms) 
+    {
+        int tid = omp_get_thread_num();
+        CUDA_CHECK(cudaSetDevice(tid));
+        int row0  = (long)p.height * tid       / ndev;
+        int nrows = (long)p.height * (tid + 1) / ndev - row0;
+
+        size_t strip_rays = (size_t)nrows * p.width * nn;
+        size_t strip_pix  = (size_t)nrows * p.width;
+        float2* d_src = nullptr;  uchar4* d_img = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_src, strip_rays * sizeof(float2)));
+#if LENS_PREVIEW
+        CUDA_CHECK(cudaMalloc(&d_img, strip_pix * sizeof(uchar4)));
+#endif
+        Masses m = upload_masses(hm, eps * eps);
+        if (tid == 0 && !verify_masses(m, hm)) exit(1);
+        
+        double k0 = omp_get_wtime();
+        launch_trace(p, m, d_src, d_img, row0, nrows);          // synchronises before returning
+        kernel_ms = (omp_get_wtime() - k0) * 1000.0;
+        CUDA_CHECK(cudaMemcpy(h_src + (size_t)row0 * p.width * nn, d_src, strip_rays * sizeof(float2), cudaMemcpyDeviceToHost));
+#if LENS_PREVIEW
+        CUDA_CHECK(cudaMemcpy(h_img + (size_t)row0 * p.width, d_img, strip_pix * sizeof(uchar4), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaFree(d_img));
+#endif
+        CUDA_CHECK(cudaFree(d_src));
+        free_masses(m);
+    }
+    // auto t1 = std::chrono::high_resolution_clock::now();
+    // double kernel_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
     size_t hits = 0;   // rays that reached the source plane
     for (size_t i = 0; i < ns; ++i) if (h_src[i].x == h_src[i].x) ++hits;   // NaN = miss
@@ -182,11 +205,8 @@ int main(int argc, char** argv)
     printf("center pixel hits source plane at (%f, %f)\n", c.x, c.y);
 
 #if LENS_PREVIEW
-    uchar4* h_img = (uchar4*)malloc(n * sizeof(uchar4));
-    CUDA_CHECK(cudaMemcpy(h_img, d_img, n * sizeof(uchar4), cudaMemcpyDeviceToHost));
     write_ppm(out_path.c_str(), h_img, p.width, p.height);
     free(h_img);
-    CUDA_CHECK(cudaFree(d_img));
 #endif
 
     // machine-readable summary (last line)
@@ -198,7 +218,5 @@ int main(int argc, char** argv)
            p.lens_half_extent, p.step, eps, cx, cy, cz, theta_E, p.ss, hits, ns, n, kernel_ms);
 
     free(h_src);
-    CUDA_CHECK(cudaFree(d_src));
-    free_masses(m);
     return 0;
 }
