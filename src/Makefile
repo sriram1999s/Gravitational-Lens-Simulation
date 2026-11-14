@@ -1,5 +1,5 @@
 NVCC  ?= nvcc
-FLAGS ?= -O2 -std=c++14
+FLAGS ?= -O2 -std=c++14 -Xcompiler -fopenmp
 SRCS   = main.cu trace.cu masses.cu ply_loader.cpp
 HDRS   = common.cuh physics.cuh preview.cuh trace.cuh masses.cuh ply_loader.hpp
 
