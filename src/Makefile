@@ -10,5 +10,11 @@ ifeq ($(PREVIEW),0)
 FLAGS += -DLENS_PREVIEW=0
 endif
 
+# make MPI=1 -> hybrid MPI + OpenMP + CUDA build (host code compiled through the MPI wrapper)
+MPICXX ?= mpicxx
+ifeq ($(MPI),1)
+FLAGS += -ccbin $(MPICXX) -DUSE_MPI
+endif
+
 clean:
 	rm -f lens out.ppm
