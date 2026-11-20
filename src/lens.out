@@ -1,0 +1,48 @@
+
+Currently Loaded Modules:
+  1) gcc/13.3.0      3) openblas/0.3.28   5) usc/13.3.0
+  2) python/3.11.9   4) openmpi/5.0.5     6) cuda/12.6.3
+
+ 
+
+##### build #####
+rm -f lens out.ppm
+nvcc -O2 -std=c++14 -Xcompiler -fopenmp -ccbin /apps/spack/2406/apps/linux-rocky8-x86_64_v3/gcc-13.3.0/openmpi-5.0.5-mufqd73/bin/mpic++ -DUSE_MPI main.cu trace.cu masses.cu ply_loader.cpp -o lens
+##### scene: demo #####
+----- demo_ref: 1 rank(s) x 1 GPU(s): --ss 2 -----
+rank 0/1 (a03-06.hpc.usc.edu) thread 0: device 0, rows [0, 768), 100.536 ms
+{"n_masses": 2, "k_total": 1.5, "k_point": 1, "width": 1024, "height": 768, "fov_y": 0.5, "z_lens": 50, "z_src": 100, "slab": 40, "step": 0.25, "eps": 0.02, "centroid": [-0.333333, 0.333333, 50.3333], "theta_E": 0.121661, "ss": 2, "hits": 3107619, "rays": 3145728, "pixels": 786432, "kernel_ms": 100.536}
+----- demo_mpi: 2 rank(s) x 2 GPU(s): --ss 2 -----
+rank 0/2 (a03-06.hpc.usc.edu) thread 1: device 1, rows [192, 384), 7.516 ms
+rank 0/2 (a03-06.hpc.usc.edu) thread 0: device 0, rows [0, 192), 2.675 ms
+rank 1/2 (b09-12.hpc.usc.edu) thread 1: device 1, rows [576, 768), 173.221 ms
+rank 1/2 (b09-12.hpc.usc.edu) thread 0: device 0, rows [384, 576), 174.832 ms
+{"n_masses": 2, "k_total": 1.5, "k_point": 1, "width": 1024, "height": 768, "fov_y": 0.5, "z_lens": 50, "z_src": 100, "slab": 40, "step": 0.25, "eps": 0.02, "centroid": [-0.333333, 0.333333, 50.3333], "theta_E": 0.121661, "ss": 2, "hits": 3107619, "rays": 3145728, "pixels": 786432, "kernel_ms": 174.832}
+  demo_mpi.bin: identical to demo_ref.bin
+  demo_mpi.ppm: identical to demo_ref.ppm
+##### scene: uneven #####
+----- uneven_ref: 1 rank(s) x 1 GPU(s): --height 767 --ss 3 -----
+rank 0/1 (a03-06.hpc.usc.edu) thread 0: device 0, rows [0, 767), 23.103 ms
+{"n_masses": 2, "k_total": 1.5, "k_point": 1, "width": 1024, "height": 767, "fov_y": 0.5, "z_lens": 50, "z_src": 100, "slab": 40, "step": 0.25, "eps": 0.02, "centroid": [-0.333333, 0.333333, 50.3333], "theta_E": 0.121661, "ss": 3, "hits": 6983057, "rays": 7068672, "pixels": 785408, "kernel_ms": 23.103}
+----- uneven_mpi: 2 rank(s) x 2 GPU(s): --height 767 --ss 3 -----
+rank 0/2 (a03-06.hpc.usc.edu) thread 1: device 1, rows [191, 383), 7.439 ms
+rank 0/2 (a03-06.hpc.usc.edu) thread 0: device 0, rows [0, 191), 5.732 ms
+rank 1/2 (b09-12.hpc.usc.edu) thread 1: device 1, rows [575, 767), 8.560 ms
+rank 1/2 (b09-12.hpc.usc.edu) thread 0: device 0, rows [383, 575), 6.350 ms
+{"n_masses": 2, "k_total": 1.5, "k_point": 1, "width": 1024, "height": 767, "fov_y": 0.5, "z_lens": 50, "z_src": 100, "slab": 40, "step": 0.25, "eps": 0.02, "centroid": [-0.333333, 0.333333, 50.3333], "theta_E": 0.121661, "ss": 3, "hits": 6983057, "rays": 7068672, "pixels": 785408, "kernel_ms": 8.560}
+  uneven_mpi.bin: identical to uneven_ref.bin
+  uneven_mpi.ppm: identical to uneven_ref.ppm
+##### scene: ply #####
+----- ply_ref: 1 rank(s) x 1 GPU(s): --ply ../test_inputs/point_mass.ply --ss 2 -----
+rank 0/1 (a03-06.hpc.usc.edu) thread 0: device 0, rows [0, 768), 8.619 ms
+{"n_masses": 1, "k_total": 1, "k_point": 1, "width": 1024, "height": 768, "fov_y": 0.5, "z_lens": 50, "z_src": 100, "slab": 40, "step": 0.25, "eps": 0.02, "centroid": [0, 0, 50], "theta_E": 0.1, "ss": 2, "hits": 3117740, "rays": 3145728, "pixels": 786432, "kernel_ms": 8.619}
+----- ply_mpi: 2 rank(s) x 2 GPU(s): --ply ../test_inputs/point_mass.ply --ss 2 -----
+rank 0/2 (a03-06.hpc.usc.edu) thread 1: device 1, rows [192, 384), 6.422 ms
+rank 0/2 (a03-06.hpc.usc.edu) thread 0: device 0, rows [0, 192), 2.225 ms
+rank 1/2 (b09-12.hpc.usc.edu) thread 1: device 1, rows [576, 768), 4.646 ms
+rank 1/2 (b09-12.hpc.usc.edu) thread 0: device 0, rows [384, 576), 2.270 ms
+{"n_masses": 1, "k_total": 1, "k_point": 1, "width": 1024, "height": 768, "fov_y": 0.5, "z_lens": 50, "z_src": 100, "slab": 40, "step": 0.25, "eps": 0.02, "centroid": [0, 0, 50], "theta_E": 0.1, "ss": 2, "hits": 3117740, "rays": 3145728, "pixels": 786432, "kernel_ms": 6.422}
+  ply_mpi.bin: identical to ply_ref.bin
+  ply_mpi.ppm: identical to ply_ref.ppm
+##### result #####
+ALL IDENTICAL
