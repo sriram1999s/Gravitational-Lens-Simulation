@@ -91,6 +91,11 @@ function renderLensSection() {
   for (const k of Object.keys(MB.RESOLUTIONS)) h += `<option${k === L.res ? ' selected' : ''}>${k}</option>`;
   h += '</select></div>';
 
+  h += '<div class="mb-param"><label class="mb-label" title="Rays per pixel; their colours are averaged for smoother edges. Cost grows with the square.">Super-sampling</label>';
+  h += '<select class="mb-select" id="mb-lens-ss">';
+  for (const [k, v] of Object.entries(MB.SUPERSAMPLING)) h += `<option value="${v}"${v === L.ss ? ' selected' : ''}>${k}</option>`;
+  h += '</select></div>';
+
   if (pr) {
     h += `<div class="mb-pred">
       <span>Predicted θ<sub>E</sub></span><b>${pr.thetaE.toFixed(4)} rad</b>
@@ -125,6 +130,8 @@ function bindLensEvents() {
   });
   const res = document.getElementById('mb-lens-res');
   if (res) res.addEventListener('change', e => { MB.lens.res = e.target.value; MB.renderUI(); });
+  const ss = document.getElementById('mb-lens-ss');
+  if (ss) ss.addEventListener('change', e => { MB.lens.ss = parseInt(e.target.value, 10) || 1; MB.renderUI(); });
   const btn = document.getElementById('mb-render-btn');
   if (btn) btn.addEventListener('click', () => MB.renderLens());
   const cam = document.getElementById('mb-lens-camview');

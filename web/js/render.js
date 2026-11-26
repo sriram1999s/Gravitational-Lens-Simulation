@@ -26,6 +26,12 @@ MB.RESOLUTIONS = {
   '1920×1080':[1920, 1080],
 };
 
+/** Super-sampling choices: label → rays per pixel side (N gives N×N rays per pixel). */
+MB.SUPERSAMPLING = { '1× (off)': 1, '2×2': 2, '3×3': 3, '4×4': 4 };
+
+/** Most rays (width · height · ss²) the server accepts in one render (server/app.py MAX_RAYS). */
+MB.MAX_RAYS = 1 << 24;
+
 MB.lens = {
   kTotal: 0.25,
   zLens: 50,
@@ -34,6 +40,7 @@ MB.lens = {
   viewAz: 0,            // degrees, rotation of the line of sight about the vertical (y) axis
   viewEl: 0,            // degrees, elevation of the line of sight
   res: '512×384',
+  ss: 1,                // super-sampling: ss × ss rays per pixel, colours averaged
   step: 0.25,
   eps: 0.02,
   checker: 2,
@@ -107,14 +114,18 @@ MB.lensPrediction = function () {
   const thetaE = Math.sqrt(L.kTotal * Dls / (Dl * Ds));
   const [W, H] = MB.RESOLUTIONS[L.res];
   // rays × masses × steps inside the default ±40 gravity slab
-  const pairs = c.n * W * H * Math.ceil(80 / L.step);
-  return { thetaE, bE: Dl * thetaE, Dl, Ds, Dls, n: c.n, pairs };
+  const rays = W * H * L.ss * L.ss;
+  const pairs = c.n * rays * Math.ceil(80 / L.step);
+  return { thetaE, bE: Dl * thetaE, Dl, Ds, Dls, n: c.n, rays, pairs };
 };
 
 /** Warnings that predict inaccurate or slow renders. */
 MB.lensWarnings = function () {
   const L = MB.lens, pr = MB.lensPrediction(), w = [];
   if (L.zSrc <= L.zLens) w.push('Source plane must be behind the lens.');
+  const [W, H] = MB.RESOLUTIONS[L.res];
+  if (W * H * L.ss * L.ss > MB.MAX_RAYS)
+    w.push(`${L.res} at ${L.ss}×${L.ss} super-sampling is over the ${(MB.MAX_RAYS / 1e6).toFixed(1)} M ray limit. Lower the resolution or the super-sampling.`);
   if (!pr) { w.push('Mass centroid is not between observer and source.'); return w; }
   if (L.step > pr.bE / 3)
     w.push(`Step ${L.step} is coarse for an Einstein radius of ${pr.bE.toFixed(2)} units — use ≤ ${(pr.bE / 3).toPrecision(2)} for accurate rings.`);
@@ -167,7 +178,7 @@ MB.renderLens = async function () {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         ply,
-        params: { k_total: L.kTotal, width: W, height: H, fov: L.fov, z_lens: L.zLens,
+        params: { k_total: L.kTotal, width: W, height: H, ss: L.ss, fov: L.fov, z_lens: L.zLens,
                   z_src: L.zSrc, step: L.step, eps: L.eps, checker: L.checker }
       })
     });
@@ -406,7 +417,7 @@ MB.repaintLensed = function () {
   const cap = document.getElementById('mb-res-caption');
   if (cap) { cap.textContent = VIEW_CAPTIONS[view]; cap.hidden = !VIEW_CAPTIONS[view]; }
 
-  if (view === 'lensed') MB.paintLensed(cv, MB.lens.lastMap, st.width, st.height);
+  if (view === 'lensed') MB.paintLensed(cv, MB.lens.lastMap, st.width, st.height, st.ss || 1);
   else if (view === 'source') MB.paintSource(sv, st, st.width, st.height);
   // half resolution: ~6 rays per footprint cell, enough to see caustics without much noise
   else MB.paintMagnification(sv, MB.lens.lastMap, st, Math.max(32, st.width >> 1), Math.max(24, st.height >> 1));
@@ -465,7 +476,8 @@ function fillStats(panel, s) {
     ['k total', fmt(s.k_total, 4)],
     ['View az / el', s.view ? `${s.view.az}° / ${s.view.el}°` : '–'],
     ['θ_E (pred.)', s.theta_E != null ? `${fmt(s.theta_E, 5)} rad` : '–'],
-    ['Rays hit source', s.hits != null ? `${(100 * s.hits / s.pixels).toFixed(1)}%` : '–'],
+    ['Rays / pixel', s.ss ? `${s.ss * s.ss} (${s.ss}×${s.ss})` : '1'],
+    ['Rays hit source', s.hits != null ? `${(100 * s.hits / (s.rays || s.pixels)).toFixed(1)}%` : '–'],
     ['GPU kernel', ms(s.kernel_ms)],
     ['Total (incl. upload, I/O)', ms(s.wall_ms)],
   ];

@@ -175,18 +175,25 @@ function makeImageShader(S, size, gridW) {
 
 /**
  * Paint the lensed image into `canvas` (sized to the render resolution).
- * map: Float32Array of 2·W·H values (x, y per pixel, row-major from top-left).
+ * map: Float32Array of 2·W·H·ss² values (x, y per ray). Pixel-major, row-major
+ * from the top-left; each pixel's ss × ss sub-samples are consecutive. With
+ * super-sampling (ss > 1) a pixel's colour is the average of its rays' colours.
  */
-MB.paintLensed = function (canvas, map, W, H) {
+MB.paintLensed = function (canvas, map, W, H, ss = 1) {
   const shade = MB.makeShader(), rgb = [0, 0, 0];
+  const nn = ss * ss, inv = 1 / nn;
   canvas.width = W; canvas.height = H;
   const g = canvas.getContext('2d');
   const img = g.createImageData(W, H);
   const px = img.data;
   for (let i = 0, n = W * H; i < n; i++) {
-    shade(map[2 * i], map[2 * i + 1], rgb);
+    let r = 0, gg = 0, b = 0;
+    for (let s = i * nn, e = s + nn; s < e; s++) {
+      shade(map[2 * s], map[2 * s + 1], rgb);
+      r += rgb[0]; gg += rgb[1]; b += rgb[2];
+    }
     const o = 4 * i;
-    px[o] = rgb[0]; px[o + 1] = rgb[1]; px[o + 2] = rgb[2]; px[o + 3] = 255;
+    px[o] = r * inv; px[o + 1] = gg * inv; px[o + 2] = b * inv; px[o + 3] = 255;
   }
   g.putImageData(img, 0, 0);
 };

@@ -44,6 +44,9 @@ def _default_bin() -> Path:
 
 LENS_BIN = Path(os.environ.get("LENS_BIN", _default_bin()))
 TIMEOUT = float(os.environ.get("LENS_TIMEOUT", "600"))
+# Rays per render (width * height * ss^2). Every ray goes back to the browser as 8 bytes
+# (~11 bytes base64), so this caps the response at roughly 180 MB.
+MAX_RAYS = 1 << 24
 
 app = FastAPI(title="Lens render server")
 
@@ -52,6 +55,7 @@ class RenderParams(BaseModel):
     k_total: float = Field(0.5, gt=0, le=100, description="total 4GM/c^2 in scene units")
     width: int = Field(512, ge=16, le=4096)
     height: int = Field(384, ge=16, le=4096)
+    ss: int = Field(1, ge=1, le=4, description="super-sampling: ss x ss rays per pixel")
     fov: float = Field(0.4, gt=0.001, lt=3.0, description="vertical FOV, radians")
     z_lens: float = Field(50, gt=0)
     z_src: float = Field(100, gt=0)
@@ -75,6 +79,10 @@ def render(req: RenderRequest):
     p = req.params
     if p.z_src <= p.z_lens:
         raise HTTPException(400, "source plane must be behind the lens (z_src > z_lens)")
+    rays = p.width * p.height * p.ss * p.ss
+    if rays > MAX_RAYS:
+        raise HTTPException(400, f"{p.width}x{p.height} at {p.ss}x{p.ss} super-sampling is {rays:,} rays, "
+                                 f"over the {MAX_RAYS:,} limit. Lower the resolution or the super-sampling.")
     if not LENS_BIN.exists():
         raise HTTPException(503, f"lens binary not found at {LENS_BIN}. Build it with `make -C src` "
                                  f"or set LENS_BIN.")
@@ -91,7 +99,7 @@ def render(req: RenderRequest):
             str(LENS_BIN), "--ply", str(ply_path), "--out", str(out_path),
             "--src-map", str(map_path),
             "--k-total", repr(p.k_total),
-            "--width", str(p.width), "--height", str(p.height),
+            "--width", str(p.width), "--height", str(p.height), "--ss", str(p.ss),
             "--fov", repr(p.fov),
             "--z-lens", repr(p.z_lens), "--z-src", repr(p.z_src),
             "--step", repr(p.step), "--eps", repr(p.eps),
@@ -124,11 +132,12 @@ def render(req: RenderRequest):
         buf = io.BytesIO()
         Image.open(out_path).save(buf, format="PNG")
 
-        # Source-plane hit positions: float32 (x, y) per pixel, NaN = miss.
+        # Source-plane hit positions: float32 (x, y) per ray, NaN = miss. Pixel-major:
+        # each pixel's ss*ss sub-samples are consecutive (sub-pixel row-major).
         # The browser colours these, so patterns/colormaps change without re-tracing.
         src_map = map_path.read_bytes() if map_path.exists() else b""
-        if src_map and len(src_map) != p.width * p.height * 8:
-            raise HTTPException(500, f"src-map has {len(src_map)} bytes, expected {p.width * p.height * 8}")
+        if src_map and len(src_map) != rays * 8:
+            raise HTTPException(500, f"src-map has {len(src_map)} bytes, expected {rays * 8}")
 
     return {
         "image": "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode(),

@@ -38,6 +38,7 @@ struct Masses {
 
 struct Params {
     int    width, height;      // observer-plane resolution in pixels
+    int    ss;                 // super-sampling: ss x ss rays per pixel (1 = one ray through the centre)
     float  fov_y;              // vertical field of view
     float3 obs_pos;            // observer position
 
