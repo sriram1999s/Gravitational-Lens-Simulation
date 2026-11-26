@@ -1,6 +1,13 @@
-#include <chrono>
+#include <algorithm>
+#include <climits>
 #include <cstring>
 #include <string>
+#include <vector>
+#include <omp.h>
+#include <unistd.h>   // gethostname
+#ifdef USE_MPI
+#include <mpi.h>
+#endif
 
 #include "common.cuh"
 #include "masses.cuh"
@@ -47,7 +54,34 @@ static void usage()
         "                    in sub-pixel row-major order. NaN = ray never reached the plane\n");
 }
 
+// Even split of `total` items into `parts` contiguous pieces: piece i starts at split(total, i, parts).
+// Used at both levels of the decomposition (MPI rank -> rows, OpenMP thread/GPU -> rows of that rank).
+static int split(int total, int i, int parts) { return (int)((long)total * i / parts); }
+
+static int run(int argc, char** argv, int rank, int nproc);
+
+// Hybrid MPI + OpenMP + CUDA (cf. as06 pi3.cu):
+//   MPI rank        -> a contiguous block of image rows        (one rank per node)
+//   OpenMP thread   -> a strip of that block on its own GPU    (one thread per GPU)
+//   CUDA thread     -> one ray
+// Strips are gathered to rank 0, which writes all output. Build with `make MPI=1`;
+// a plain `make` builds the single-process OpenMP + CUDA version (rank 0 of 1).
 int main(int argc, char** argv)
+{
+    int rank = 0, nproc = 1;
+#ifdef USE_MPI
+    MPI_Init(&argc, &argv);
+    MPI_Comm_rank(MPI_COMM_WORLD, &rank);
+    MPI_Comm_size(MPI_COMM_WORLD, &nproc);
+#endif
+    int rc = run(argc, argv, rank, nproc);
+#ifdef USE_MPI
+    MPI_Finalize();
+#endif
+    return rc;
+}
+
+static int run(int argc, char** argv, int rank, int nproc)
 {
     Params p;
     p.width            = 1024;
@@ -92,7 +126,7 @@ int main(int argc, char** argv)
         #if LENS_PREVIEW
         else if (a == "--checker")  p.src_checker_size = (float)atof(next());
         #endif
-        else if (a == "-h" || a == "--help") { usage(); return 0; }
+        else if (a == "-h" || a == "--help") { if (rank == 0) usage(); return 0; }
         else { fprintf(stderr, "unknown option %s\n", a.c_str()); usage(); return 2; }
     }
     if (p.width <= 0 || p.height <= 0 || p.step <= 0.f || p.z_src <= p.obs_pos.z) {
@@ -149,24 +183,110 @@ int main(int argc, char** argv)
     size_t nn = (size_t)p.ss * p.ss;                 // rays per pixel
     size_t ns = n * nn;                              // rays (= src-map entries)
 
-    Masses m = upload_masses(hm, eps * eps);
-    if (!verify_masses(m, hm)) return 1;
-
-    float2* d_src = nullptr;
-    uchar4* d_img = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_src, ns * sizeof(float2)));
-#if LENS_PREVIEW
-    CUDA_CHECK(cudaMalloc(&d_img, n * sizeof(uchar4)));
+#ifdef USE_MPI
+    // MPI_Gatherv counts/displacements are ints (src-map: 2 floats per ray, image: 4 bytes per pixel)
+    if (std::max(ns * 2, n * 4) > (size_t)INT_MAX) {
+        if (rank == 0) fprintf(stderr, "image too large for MPI gather (%zu rays)\n", ns);
+        return 1;
+    }
 #endif
 
-    auto t0 = std::chrono::high_resolution_clock::now();
-    launch_trace(p, m, d_src, d_img);          // synchronises before returning
-    auto t1 = std::chrono::high_resolution_clock::now();
-    double kernel_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    // ---- level 1: this MPI rank's block of rows [rrow0, rrow0 + rnrows) ----
+    const int    rrow0  = split(p.height, rank,     nproc);
+    const int    rnrows = split(p.height, rank + 1, nproc) - rrow0;
+    const size_t rn     = (size_t)rnrows * p.width;   // pixels owned by this rank
+    const size_t rns    = rn * nn;                    // rays owned by this rank
 
-    float2* h_src = (float2*)malloc(ns * sizeof(float2));
-    if (!h_src) { fprintf(stderr, "out of host memory for %zu rays\n", ns); return 1; }
-    CUDA_CHECK(cudaMemcpy(h_src, d_src, ns * sizeof(float2), cudaMemcpyDeviceToHost));
+    int ndev; CUDA_CHECK(cudaGetDeviceCount(&ndev));   // GPUs visible to this rank
+
+    // host buffers for this rank's rows only (row 0 of the buffer = global row rrow0)
+    float2* l_src = (float2*)malloc(std::max(rns, (size_t)1) * sizeof(float2));
+    uchar4* l_img = nullptr;
+    if (!l_src) { fprintf(stderr, "rank %d: out of host memory for %zu rays\n", rank, rns); return 1; }
+#if LENS_PREVIEW
+    l_img = (uchar4*)malloc(std::max(rn, (size_t)1) * sizeof(uchar4));
+    if (!l_img) { fprintf(stderr, "rank %d: out of host memory for %zu pixels\n", rank, rn); return 1; }
+#endif
+
+    // ---- level 2: one OpenMP thread per GPU, each traces a strip of the rank's block ----
+    double kernel_ms = 0.0;
+    #pragma omp parallel num_threads(ndev) reduction(max:kernel_ms)
+    {
+        int tid = omp_get_thread_num();
+        CUDA_CHECK(cudaSetDevice(tid));
+        int row0  = rrow0 + split(rnrows, tid,     ndev);   // global row (the kernel aims rays with it)
+        int nrows = rrow0 + split(rnrows, tid + 1, ndev) - row0;
+        size_t off = (size_t)(row0 - rrow0) * p.width;      // pixel offset inside this rank's buffer
+
+        size_t strip_rays = (size_t)nrows * p.width * nn;
+        size_t strip_pix  = (size_t)nrows * p.width;
+        float2* d_src = nullptr;  uchar4* d_img = nullptr;
+        CUDA_CHECK(cudaMalloc(&d_src, strip_rays * sizeof(float2)));
+#if LENS_PREVIEW
+        CUDA_CHECK(cudaMalloc(&d_img, strip_pix * sizeof(uchar4)));
+#endif
+        Masses m = upload_masses(hm, eps * eps);            // device pointers are per GPU
+        if (rank == 0 && tid == 0 && !verify_masses(m, hm)) exit(1);
+
+        double k0 = omp_get_wtime();
+        launch_trace(p, m, d_src, d_img, row0, nrows);      // synchronises before returning
+        kernel_ms = (omp_get_wtime() - k0) * 1000.0;
+
+        // which GPU did what (stderr, so stdout's last line stays the JSON summary)
+        int dev_used = -1;
+        CUDA_CHECK(cudaGetDevice(&dev_used));
+        char host[64] = "?";
+        gethostname(host, sizeof(host));
+        fprintf(stderr, "rank %d/%d (%s) thread %d: device %d, rows [%d, %d), %.3f ms\n",
+                rank, nproc, host, tid, dev_used, row0, row0 + nrows, kernel_ms);
+
+        CUDA_CHECK(cudaMemcpy(l_src + off * nn, d_src, strip_rays * sizeof(float2), cudaMemcpyDeviceToHost));
+#if LENS_PREVIEW
+        CUDA_CHECK(cudaMemcpy(l_img + off, d_img, strip_pix * sizeof(uchar4), cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaFree(d_img));
+#endif
+        CUDA_CHECK(cudaFree(d_src));
+        free_masses(m);
+    }
+
+    // ---- gather every rank's rows to rank 0 ----
+    float2* h_src = l_src;   // single process: this rank already holds the whole image
+    uchar4* h_img = l_img;
+#ifdef USE_MPI
+    {
+        // every rank derives all ranks' row blocks from the same split() formula
+        std::vector<int> cnt_src(nproc), dsp_src(nproc), cnt_img(nproc), dsp_img(nproc);
+        for (int r = 0; r < nproc; ++r) {
+            int r0 = split(p.height, r, nproc), nr = split(p.height, r + 1, nproc) - r0;
+            cnt_src[r] = (int)((size_t)nr * p.width * nn * 2);   // floats (x, y per ray)
+            dsp_src[r] = (int)((size_t)r0 * p.width * nn * 2);
+            cnt_img[r] = nr * p.width * 4;                         // bytes (RGBA per pixel)
+            dsp_img[r] = r0 * p.width * 4;
+        }
+        if (rank == 0) {
+            h_src = (float2*)malloc(ns * sizeof(float2));
+            if (!h_src) { fprintf(stderr, "out of host memory for %zu rays\n", ns); MPI_Abort(MPI_COMM_WORLD, 1); }
+#if LENS_PREVIEW
+            h_img = (uchar4*)malloc(n * sizeof(uchar4));
+            if (!h_img) { fprintf(stderr, "out of host memory for %zu pixels\n", n); MPI_Abort(MPI_COMM_WORLD, 1); }
+#endif
+        }
+        MPI_Gatherv(l_src, cnt_src[rank], MPI_FLOAT, h_src, cnt_src.data(), dsp_src.data(),
+                    MPI_FLOAT, 0, MPI_COMM_WORLD);
+#if LENS_PREVIEW
+        MPI_Gatherv(l_img, cnt_img[rank], MPI_UNSIGNED_CHAR, h_img, cnt_img.data(), dsp_img.data(),
+                    MPI_UNSIGNED_CHAR, 0, MPI_COMM_WORLD);
+#endif
+        // slowest GPU across all ranks
+        double kmax = 0.0;
+        MPI_Reduce(&kernel_ms, &kmax, 1, MPI_DOUBLE, MPI_MAX, 0, MPI_COMM_WORLD);
+        kernel_ms = kmax;
+
+        free(l_src);
+        free(l_img);
+        if (rank != 0) return 0;   // only rank 0 writes files / prints the summary
+    }
+#endif
 
     size_t hits = 0;   // rays that reached the source plane
     for (size_t i = 0; i < ns; ++i) if (h_src[i].x == h_src[i].x) ++hits;   // NaN = miss
@@ -182,11 +302,8 @@ int main(int argc, char** argv)
     printf("center pixel hits source plane at (%f, %f)\n", c.x, c.y);
 
 #if LENS_PREVIEW
-    uchar4* h_img = (uchar4*)malloc(n * sizeof(uchar4));
-    CUDA_CHECK(cudaMemcpy(h_img, d_img, n * sizeof(uchar4), cudaMemcpyDeviceToHost));
     write_ppm(out_path.c_str(), h_img, p.width, p.height);
     free(h_img);
-    CUDA_CHECK(cudaFree(d_img));
 #endif
 
     // machine-readable summary (last line)
@@ -198,7 +315,5 @@ int main(int argc, char** argv)
            p.lens_half_extent, p.step, eps, cx, cy, cz, theta_E, p.ss, hits, ns, n, kernel_ms);
 
     free(h_src);
-    CUDA_CHECK(cudaFree(d_src));
-    free_masses(m);
     return 0;
 }

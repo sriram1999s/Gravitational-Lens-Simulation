@@ -10,19 +10,23 @@
 // src_map layout (pixel-major): pixel i (row-major from the top-left) owns entries
 // i*N*N ... i*N*N + N*N - 1, sub-sample index = sy*N + sx (sy counted from the top).
 // For N = 1 this is exactly one entry per pixel.
-__global__ void trace_kernel(Params p, Masses m, float2* src_map)
+
+// modified to calculate for one strip of image rows
+__global__ void trace_kernel(Params p, Masses m, float2* src_map, int row0, int nrows)
 {
     // mapping cuda thread to the 2d sub-pixel grid
     const int N  = p.ss;
     int gx = blockIdx.x * blockDim.x + threadIdx.x;
     int gy = blockIdx.y * blockDim.y + threadIdx.y;
     // check if within dimensions of observer plane
-    if (gx >= p.width * N || gy >= p.height * N)
+    if (gx >= p.width * N || gy >= nrows * N)
         return;
 
     // which pixel, and which sub-pixel inside it
     int px = gx / N, sx = gx - px * N;
     int py = gy / N, sy = gy - py * N;
+    int global_py = py + row0;
+
     // map to flat array (for output buffer)
     int idx = (py * p.width + px) * N * N + sy * N + sx;
 
@@ -34,7 +38,7 @@ __global__ void trace_kernel(Params p, Masses m, float2* src_map)
     // u and v are calculated w.r.t the center of image plane using interpolation.
     // The ray aims at the centre of its sub-pixel: px + (sx + 0.5)/N (= px + 0.5 when N = 1)
     float fx = px + (sx + 0.5f) / N;
-    float fy = py + (sy + 0.5f) / N;
+    float fy = global_py + (sy + 0.5f) / N;
     float u = (2.0f * fx / p.width  - 1.0f) * aspect * t;
 
     float v = (1.0f - 2.0f * fy / p.height) * t;
@@ -70,11 +74,13 @@ __global__ void trace_kernel(Params p, Masses m, float2* src_map)
 
 #if LENS_PREVIEW
 // Preview image: average the shaded colour of each pixel's N x N rays (lost ray = black).
-__global__ void resolve_kernel(Params p, const float2* src_map, uchar4* image)
+
+// modified to compute for a strip of rows
+__global__ void resolve_kernel(Params p, const float2* src_map, uchar4* image, int row0, int nrows)
 {
     int px = blockIdx.x * blockDim.x + threadIdx.x;
     int py = blockIdx.y * blockDim.y + threadIdx.y;
-    if (px >= p.width || py >= p.height)
+    if (px >= p.width || py >= nrows)
         return;
 
     const int nn  = p.ss * p.ss;
@@ -93,19 +99,20 @@ __global__ void resolve_kernel(Params p, const float2* src_map, uchar4* image)
 }
 #endif
 
-void launch_trace(const Params& p, const Masses& m, float2* d_src, uchar4* d_img)
+void launch_trace(const Params& p, const Masses& m, float2* d_src, uchar4* d_img, int row0, int nrows)
 {
+    if (nrows <= 0) return;
     dim3 block(16, 16);
     dim3 grid((p.width  * p.ss + block.x - 1) / block.x,
-              (p.height * p.ss + block.y - 1) / block.y);
+              (nrows * p.ss + block.y - 1) / block.y);
 
-    trace_kernel<<<grid, block>>>(p, m, d_src);
+    trace_kernel<<<grid, block>>>(p, m, d_src, row0, nrows);
     CUDA_CHECK(cudaGetLastError());
 
 #if LENS_PREVIEW
     dim3 pgrid((p.width  + block.x - 1) / block.x,
-               (p.height + block.y - 1) / block.y);
-    resolve_kernel<<<pgrid, block>>>(p, d_src, d_img);
+               (nrows + block.y - 1) / block.y);
+    resolve_kernel<<<pgrid, block>>>(p, d_src, d_img, row0, nrows);
     CUDA_CHECK(cudaGetLastError());
 #else
     (void)d_img;
