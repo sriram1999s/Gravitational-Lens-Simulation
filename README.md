@@ -2,6 +2,21 @@
 
 A GPU ray tracer that simulates **gravitational lensing** through arbitrary 3D mass distributions. You build a lens out of point-cloud components (galaxies, dark-matter halos, gas clouds, filaments, …) in a browser, and a CUDA engine traces millions of light rays through it to show how a background source would look from Earth. The engine supports super-sampling and scales from one GPU to several GPUs per node (OpenMP) and several nodes (MPI).
 
+![Mass Distribution Builder: a 3,000-point gas cloud lensing a background galaxy into an Einstein ring](docs/ui.png)
+
+*Left: build the lens from mass components. Centre: the 3D scene (observer, lens, source plane). Right: the GPU-traced lensed image, with the predicted Einstein ring.*
+
+### Highlights
+
+- **Full 3D ray marching** through arbitrary mass distributions, not the thin-lens shortcut.
+- **CUDA + OpenMP + MPI.** Tested on USC CARC with 2 nodes × 2 GPUs. Output is byte-identical to a single-GPU run.
+- **Physically validated.** The measured Einstein angle is within 0.3–1 % of theory.
+- **Interactive builder.** Compose galaxies, dark-matter halos and gas clouds in the browser, then view the lensed image, source plane and magnification map.
+
+| Scene (1024×767, 3×3 super-sampling) | 1 GPU | 4 GPUs across 2 nodes |
+|---|---|---|
+| GPU kernel time | 23.1 ms | 8.6 ms (**2.7× faster**) |
+
 ```
 web/  (Mass Distribution Builder) ──PLY──▶ server/app.py ──▶ src/lens (CUDA) ──▶ image + source map back to the browser
 ```
