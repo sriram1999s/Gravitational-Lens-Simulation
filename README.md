@@ -17,8 +17,19 @@ A GPU ray tracer that simulates **gravitational lensing** through arbitrary 3D m
 |---|---|---|
 | GPU kernel time | 23.1 ms | 8.6 ms (**2.7× faster**) |
 
-```
-web/  (Mass Distribution Builder) ──PLY──▶ server/app.py ──▶ src/lens (CUDA) ──▶ image + source map back to the browser
+### Architecture
+
+```mermaid
+flowchart LR
+    UI["Browser builder<br/>(web/, Three.js)"] -- "PLY + params" --> API["Render server<br/>(server/app.py, FastAPI)"]
+    API -- "runs" --> ENG
+    subgraph ENG["Lens engine (src/lens)"]
+        direction TB
+        MPI["MPI ranks<br/>one per node · row blocks"] --> OMP["OpenMP threads<br/>one per GPU · row strips"]
+        OMP --> CUDA["CUDA threads<br/>one per light ray"]
+    end
+    ENG -- "image + source map" --> API
+    API -- "PNG + stats" --> UI
 ```
 
 ## Contents
