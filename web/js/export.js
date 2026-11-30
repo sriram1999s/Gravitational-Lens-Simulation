@@ -8,23 +8,28 @@ window.MB = window.MB || {};
  */
 MB.buildPLY = function (components, seed, xform) {
   // xform (optional): (x, y, z) => [x', y', z'], e.g. into the observer's frame
+  // Each vertex carries its own strength k = (component k) / (component point count),
+  // so components at different depths can have different masses (multi-plane lensing).
   const arrays = [];
   let total = 0;
   for (const comp of components) {
     if (!comp.visible) continue;
     const pts = MB.generatePoints(comp, comp.numPoints, seed);
-    arrays.push(pts);
-    total += pts.length / 3;
+    const n = pts.length / 3;
+    if (!n) continue;
+    arrays.push({ pts, k: (comp.k ?? MB.DEFAULT_K) / n });
+    total += n;
   }
   const lines = [
     'ply', 'format ascii 1.0', 'element vertex ' + total,
-    'property float x', 'property float y', 'property float z', 'end_header'
+    'property float x', 'property float y', 'property float z', 'property float k', 'end_header'
   ];
-  for (const arr of arrays) {
+  for (const { pts: arr, k } of arrays) {
+    const ks = k.toExponential(6);
     for (let i = 0; i < arr.length; i += 3) {
       let x = arr[i], y = arr[i + 1], z = arr[i + 2];
       if (xform) [x, y, z] = xform(x, y, z);
-      lines.push(x.toFixed(6) + ' ' + y.toFixed(6) + ' ' + z.toFixed(6));
+      lines.push(x.toFixed(6) + ' ' + y.toFixed(6) + ' ' + z.toFixed(6) + ' ' + ks);
     }
   }
   return lines.join('\n') + '\n';
@@ -35,10 +40,12 @@ MB.buildPLY = function (components, seed, xform) {
  */
 MB.buildConfig = function (components, seed) {
   const cfg = { seed, components: [] };
+  if (MB.sortedSources) cfg.sourcePlanes = MB.sortedSources().map(s => s.z);   // distances from the observer
   for (const comp of components) {
     if (!comp.visible) continue;
     const entry = {
       type: comp.type,
+      k: comp.k ?? MB.DEFAULT_K,                                       // 4GM/c² of the whole component
       center: [comp.cx, comp.cy, comp.cz],
       rotation: [comp.rotX || 0, comp.rotY || 0, comp.rotZ || 0],   // degrees, applied X then Y then Z about center
       numPoints: comp.numPoints,

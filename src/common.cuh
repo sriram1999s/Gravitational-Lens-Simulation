@@ -36,6 +36,9 @@ struct Masses {
     float eps2;               // softening term, squared
 };
 
+// Most source planes one render can record (multi-plane lensing, --z-src Z1,Z2,...)
+#define MAX_SRC_PLANES 4
+
 struct Params {
     int    width, height;      // observer-plane resolution in pixels
     int    ss;                 // super-sampling: ss x ss rays per pixel (1 = one ray through the centre)
@@ -44,7 +47,11 @@ struct Params {
 
     float  z_lens;             // lens center along z
     float  lens_half_extent;   // [CHANGED] comment only: gravity is applied only for |z - z_lens| < this
-    float  z_src;              // source plane position along z
+    float  z_src;              // farthest source plane along z (= z_srcs[n_src - 1])
+    int    n_src;              // number of source planes (1 .. MAX_SRC_PLANES)
+    float  z_srcs[MAX_SRC_PLANES];   // source planes along z, nearest first (non-decreasing).
+                               // A ray records where it crosses each one and keeps going, so
+                               // masses behind a nearer plane still bend light from farther ones.
 
     float  step;               // ray-march step length
     int    max_steps;          // hard cap on steps per ray

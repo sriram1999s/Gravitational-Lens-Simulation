@@ -56,9 +56,7 @@ MB.renderUI = function () {
 /* ── Lensing section ───────────────────────────────────────── */
 
 const LENS_FIELDS = [
-  { key: 'kTotal', label: 'Strength k = 4GM/c²', min: 0.001, max: 5,   step: 0.001 },
-  { key: 'zLens',  label: 'Lens distance D<sub>l</sub>',  min: 5,     max: 200, step: 1 },
-  { key: 'zSrc',   label: 'Source distance D<sub>s</sub>', min: 10,   max: 400, step: 1 },
+  { key: 'zLens',  label: 'Lens centre distance D<sub>l</sub>', min: 5, max: 200, step: 1 },
   { key: 'fov',    label: 'Field of view (rad)',  min: 0.02,  max: 1.5, step: 0.01 },
   { key: 'viewAz', label: 'View azimuth (°)',     min: -180,  max: 180, step: 1 },
   { key: 'viewEl', label: 'View elevation (°)',   min: -89,   max: 89,  step: 1 },
@@ -83,6 +81,23 @@ function renderLensSection() {
       </label></div>`;
   }
 
+  // Source planes (multi-plane lensing): listed nearest first
+  h += '<div class="mb-param"><label class="mb-label" title="Each plane is a background source at its own distance. ' +
+       'Light from a far plane is bent by every mass in front of it, including masses behind nearer planes.">Source planes D<sub>s</sub></label>';
+  for (const S of MB.sortedSources()) {
+    const i = MB.sources.indexOf(S), active = i === MB.activeSource;
+    const vis = S.visible !== false;
+    h += `<div class="mb-src-row${active ? ' active' : ''}">
+      <button class="mb-src-pick" data-src-pick="${i}" title="Edit this plane's pattern">${active ? '●' : '○'}</button>
+      <input type="number" class="mb-num" data-src-z="${i}" min="1" max="10000" step="1" value="${S.z}">
+      <button class="mb-icon-btn" data-src-vis="${i}" title="${vis ? 'Hide in' : 'Show in'} lensed image">${vis ? '👁' : '👁‍🗨'}</button>
+      ${MB.sources.length > 1 ? `<button class="mb-icon-btn" data-src-del="${i}" title="Remove plane">✕</button>` : ''}
+    </div>`;
+  }
+  if (MB.sources.length < MB.MAX_SOURCES)
+    h += '<button class="mb-btn mb-btn-sm" id="mb-src-add">+ Add source plane</button>';
+  h += '</div>';
+
   h += '<button class="mb-btn mb-btn-sm" id="mb-lens-camview" title="Look at the masses from where the 3D camera is">Use current 3D view direction</button>';
   h += `<label class="mb-check"><input type="checkbox" id="mb-lens-src3d" ${L.showSrc3D !== false ? 'checked' : ''}>Show source pattern on the 3D source plane</label>`;
 
@@ -96,21 +111,30 @@ function renderLensSection() {
   for (const [k, v] of Object.entries(MB.SUPERSAMPLING)) h += `<option value="${v}"${v === L.ss ? ' selected' : ''}>${k}</option>`;
   h += '</select></div>';
 
-  if (pr) {
-    h += `<div class="mb-pred">
-      <span>Predicted θ<sub>E</sub></span><b>${pr.thetaE.toFixed(4)} rad</b>
-      <span>Einstein radius at lens</span><b>${pr.bE.toFixed(2)} units</b>
-      <span>Points rendered</span><b>${pr.n.toLocaleString()}</b>
-    </div>`;
+  if (pr.lenses.length) {
+    h += '<div class="mb-pred">';
+    if (pr.thetaE) {
+      h += `<span>Predicted θ<sub>E</sub>${pr.lenses.length > 1 ? ' (all mass)' : ''}</span><b>${pr.thetaE.toFixed(4)} rad</b>
+            <span>Einstein radius at lens</span><b>${pr.bE.toFixed(2)} units</b>`;
+    }
+    if (pr.lenses.length > 1) {
+      // each lens on its own, against the farthest source plane
+      for (const l of pr.lenses) {
+        h += `<span style="color:${l.color}">${escapeText(l.name)} · D ${+l.Dl.toFixed(1)}</span>` +
+             `<b>${l.thetaE ? l.thetaE.toFixed(4) + ' rad' : '–'}</b>`;
+      }
+    }
+    h += `<span>Points rendered</span><b>${pr.n.toLocaleString()}</b></div>`;
   }
   for (const w of MB.lensWarnings()) h += `<div class="mb-warn">${escapeText(w)}</div>`;
 
   const disabled = L.busy || L.backend === 'offline' || L.backend === 'nobin';
   h += `<button class="mb-btn mb-btn-render" id="mb-render-btn" ${disabled ? 'disabled' : ''}>${
         L.busy ? 'Rendering…' : 'Render lensed image'}</button>`;
-  h += '<p class="mb-hint">Every point has equal mass; k is split across all rendered points. ' +
+  h += '<p class="mb-hint">Each component\'s mass k is split evenly across its points. ' +
+       'Place components at different depths (Center Z) and add source planes for multi-plane lensing. ' +
        'The observer (blue dot in 3D) looks at the lens centre from the view direction; ' +
-       'the orange frame is the source plane.</p>';
+       'the coloured frames are the source planes. Predicted θ<sub>E</sub> values are for the farthest plane.</p>';
   h += '</div>';
   return h;
 }
@@ -138,6 +162,29 @@ function bindLensEvents() {
   if (cam) cam.addEventListener('click', () => MB.useCameraView());
   const s3 = document.getElementById('mb-lens-src3d');
   if (s3) s3.addEventListener('change', e => { MB.lens.showSrc3D = e.target.checked; MB.renderUI(); });
+
+  // Source planes
+  const srcChanged = () => { MB.renderUI(); MB.refreshResultPanel(); };
+  const add = document.getElementById('mb-src-add');
+  if (add) add.addEventListener('click', () => { MB.addSource(); srcChanged(); });
+  document.querySelectorAll('[data-src-pick]').forEach(b => b.addEventListener('click', () => {
+    MB.activeSource = +b.dataset.srcPick; srcChanged();
+  }));
+  document.querySelectorAll('[data-src-del]').forEach(b => b.addEventListener('click', () => {
+    MB.removeSource(+b.dataset.srcDel); srcChanged();
+  }));
+  document.querySelectorAll('[data-src-vis]').forEach(b => b.addEventListener('click', () => {
+    const S = MB.sources[+b.dataset.srcVis];
+    S.visible = S.visible === false;
+    MB.renderUI(); MB.refreshResultPanel();
+  }));
+  document.querySelectorAll('[data-src-z]').forEach(inp => inp.addEventListener('change', e => {
+    const v = parseFloat(e.target.value);
+    if (!isFinite(v)) return;
+    const S = MB.sources[+e.target.dataset.srcZ];
+    S.z = Math.min(+e.target.max, Math.max(+e.target.min, v));
+    MB.renderUI();
+  }));
 }
 
 function renderCard(comp, idx) {
@@ -156,10 +203,19 @@ function renderCard(comp, idx) {
   // Points
   h += slider('numPoints', 'Points', comp.numPoints, 100, 50000, 100, idx);
 
-  // Position
+  // Mass of this component: k = 4GM/c², split evenly across its points
+  h += `<div class="mb-param">
+    <label class="mb-label mb-label-plain"><span title="Lens strength 4GM/c² of this component, in scene units">Mass k = 4GM/c²</span>
+      <input type="number" class="mb-num mb-comp-k" data-idx="${idx}" min="0" max="10" step="0.01" value="${comp.k ?? MB.DEFAULT_K}">
+    </label></div>`;
+
+  // Position. Center Z moves the component along the line of sight: its distance
+  // from the observer is (lens centre distance + its depth in the view direction).
   h += slider('cx', 'Center X', comp.cx, -20, 20, 0.5, idx);
   h += slider('cy', 'Center Y', comp.cy, -20, 20, 0.5, idx);
-  h += slider('cz', 'Center Z', comp.cz, -20, 20, 0.5, idx);
+  h += slider('cz', 'Center Z', comp.cz, -45, 45, 0.5, idx);
+  const D = MB.lens.zLens + MB.toCamera(comp.cx, comp.cy, comp.cz)[2];
+  h += `<p class="mb-hint mb-dist" id="mb-dist-${idx}">Distance from observer: ${D.toFixed(1)}</p>`;
 
   // Orientation (degrees, about the component centre)
   h += slider('rotX', 'Rotate X°', comp.rotX || 0, -180, 180, 1, idx);
@@ -244,10 +300,24 @@ function bindEvents() {
       comp[key] = val;
       const valSpan = document.getElementById(`mb-val-${idx}-${key}`);
       if (valSpan) valSpan.textContent = val;
+      const dist = document.getElementById(`mb-dist-${idx}`);
+      if (dist && (key === 'cx' || key === 'cy' || key === 'cz'))
+        dist.textContent = `Distance from observer: ${(MB.lens.zLens + MB.toCamera(comp.cx, comp.cy, comp.cz)[2]).toFixed(1)}`;
       MB.rebuildComponent(idx);
     });
     // On release, refresh derived values (centroid, θ_E, warnings)
     sl.addEventListener('change', () => MB.renderUI());
+  });
+
+  // Component mass k (does not change the point cloud, only predictions and the render)
+  document.querySelectorAll('.mb-comp-k').forEach(inp => {
+    inp.addEventListener('change', e => {
+      const comp = MB.state.components[parseInt(e.target.dataset.idx)];
+      const v = parseFloat(e.target.value);
+      if (!comp || !isFinite(v)) return;
+      comp.k = Math.min(+e.target.max, Math.max(+e.target.min, v));
+      MB.renderUI();
+    });
   });
 
   // Distribution mode selects

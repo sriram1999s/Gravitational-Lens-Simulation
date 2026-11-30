@@ -29,7 +29,8 @@ make clean && make MPI=1 || { echo "BUILD FAILED"; exit 1; }
 
 OUT=carc_test
 mkdir -p "$OUT"
-PLY=../test_inputs/point_mass.ply   # a real point-cloud scene in addition to the built-in demo
+PLY=../test_inputs/point_mass.ply        # a real point-cloud scene in addition to the built-in demo
+MULTI=../test_inputs/two_lens_planes.ply # multi-plane lensing: lenses at z=30 and z=70, per-point k
 fail=0
 
 # run NAME RANKS GPUS ARGS... : RANKS MPI ranks (one per node); GPUS=1 restricts each rank to GPU 0
@@ -49,9 +50,11 @@ compare() {
     done
 }
 
-for scene in "demo:--ss 2" "uneven:--height 767 --ss 3" "ply:--ply $PLY --ss 2"; do
+for scene in "demo:--ss 2" "uneven:--height 767 --ss 3" "ply:--ply $PLY --ss 2" \
+             "multiplane:--ply $MULTI --z-src 50,100 --height 767 --ss 2"; do
     name=${scene%%:*}; args=${scene#*:}
     [ "$name" = ply ] && [ ! -f "$PLY" ] && { echo "skip ply scene ($PLY not found)"; continue; }
+    [ "$name" = multiplane ] && [ ! -f "$MULTI" ] && { echo "skip multiplane scene ($MULTI not found)"; continue; }
     echo "##### scene: $name #####"
     run "${name}_ref" 1 1 $args || fail=1     # 1 rank, 1 GPU   (reference)
     run "${name}_mpi" 2 2 $args || fail=1     # 2 ranks x 2 GPUs (hybrid)

@@ -36,6 +36,7 @@ MB.addComponent = function (type) {
     id: MB.state.nextId++,
     type,
     numPoints: typeDef.defaultPts,
+    k: MB.DEFAULT_K,      // lens strength 4GM/c² of this component, split across its points
     cx: 0, cy: 0, cz: 0,
     rotX: 0, rotY: 0, rotZ: 0,
     visible: true,

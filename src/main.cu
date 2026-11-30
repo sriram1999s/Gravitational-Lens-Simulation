@@ -23,8 +23,15 @@
 //
 // PLY coordinates are relative to the lens centre: a point at (0,0,0) in the
 // file sits at (0, 0, z_lens) in the scene. Use --absolute to disable the shift.
-// Every point has equal mass; the total strength k_total = 4GM_total/c^2 (scene
-// units) is split evenly, so the physics does not change with point count.
+// If the PLY has a per-vertex `k` property, each point keeps its own strength
+// (so lenses at different depths can have different masses). Otherwise every
+// point has equal mass and k_total = 4GM_total/c^2 (scene units) is split evenly,
+// so the physics does not change with point count.
+//
+// Multi-plane lensing: masses may sit at any depth between observer and source,
+// and --z-src takes up to MAX_SRC_PLANES comma-separated planes (e.g. 70,100).
+// Each ray records where it crosses every plane; the src-map then holds one
+// block per plane, nearest first.
 //
 // The last stdout line is a JSON object with run statistics (read by server/app.py).
 // ---------------------------------------------------------------------------
@@ -35,14 +42,15 @@ static void usage()
         "usage: lens [--ply FILE] [options]\n"
         "  --ply FILE        point-cloud masses (ascii or binary_little_endian PLY)\n"
         "  --absolute        do not shift PLY z by z_lens\n"
-        "  --k-total K       total lens strength 4GM/c^2 in scene units (default 1.0)\n"
-        "  --k-point K       per-point strength (overrides --k-total)\n"
+        "  --k-total K       total lens strength 4GM/c^2 in scene units (default 1.0);\n"
+        "                    ignored if the PLY has a per-vertex `k` property\n"
+        "  --k-point K       per-point strength (overrides --k-total and PLY `k`)\n"
         "  --width W         image width  (default 1024)\n"
         "  --height H        image height (default 768)\n"
         "  --ss N            super-sampling: N x N rays per pixel, colours averaged (default 1, max 8)\n"
         "  --fov F           vertical field of view, radians (default 0.5)\n"
         "  --z-lens Z        lens centre along z (default 50)\n"
-        "  --z-src Z         source plane along z (default 100)\n"
+        "  --z-src Z[,Z2..]  source plane(s) along z, nearest first, up to 4 (default 100)\n"
         "  --step S          ray-march step (default 0.25)\n"
         "  --slab H          gravity slab half-extent around z_lens (default: max(40, mass extent + 2))\n"
         "  --eps E           softening length (default 0.02)\n"
@@ -51,7 +59,27 @@ static void usage()
         "  --src-map FILE    also write where each pixel's ray hits the source plane:\n"
         "                    width*height*N*N pairs of little-endian float32 (x, y). Pixel-major,\n"
         "                    row-major from the top-left pixel; each pixel holds its N*N sub-samples\n"
-        "                    in sub-pixel row-major order. NaN = ray never reached the plane\n");
+        "                    in sub-pixel row-major order. NaN = ray never reached the plane.\n"
+        "                    With several source planes, one such block per plane, nearest first\n");
+}
+
+// "70,100" -> {70, 100}. Returns false on a malformed list.
+static bool parse_planes(const char* s, std::vector<float>& out)
+{
+    out.clear();
+    std::string str(s), tok;
+    size_t start = 0;
+    while (start <= str.size()) {
+        size_t comma = str.find(',', start);
+        tok = str.substr(start, comma == std::string::npos ? std::string::npos : comma - start);
+        char* end = nullptr;
+        double v = strtod(tok.c_str(), &end);
+        if (tok.empty() || end == tok.c_str() || *end != '\0' || !std::isfinite(v)) return false;
+        out.push_back((float)v);
+        if (comma == std::string::npos) break;
+        start = comma + 1;
+    }
+    return !out.empty();
 }
 
 // Even split of `total` items into `parts` contiguous pieces: piece i starts at split(total, i, parts).
@@ -92,6 +120,8 @@ static int run(int argc, char** argv, int rank, int nproc)
     p.z_lens           = 50.f;
     p.lens_half_extent = -1.f;   // auto
     p.z_src            = 100.f;
+    p.n_src            = 1;
+    p.z_srcs[0]        = 100.f;
     p.step             = 0.25f;
     p.max_steps        = 0;      // auto
     #if LENS_PREVIEW
@@ -117,7 +147,18 @@ static int run(int argc, char** argv, int rank, int nproc)
         else if (a == "--ss")       p.ss     = atoi(next());
         else if (a == "--fov")      p.fov_y  = (float)atof(next());
         else if (a == "--z-lens")   p.z_lens = (float)atof(next());
-        else if (a == "--z-src")    p.z_src  = (float)atof(next());
+        else if (a == "--z-src") {
+            const char* v = next();
+            std::vector<float> zs;
+            if (!parse_planes(v, zs)) { fprintf(stderr, "bad --z-src '%s'\n", v); return 2; }
+            if ((int)zs.size() > MAX_SRC_PLANES) {
+                fprintf(stderr, "--z-src: at most %d source planes\n", MAX_SRC_PLANES);
+                return 2;
+            }
+            p.n_src = (int)zs.size();
+            for (int j = 0; j < p.n_src; ++j) p.z_srcs[j] = zs[j];
+            p.z_src = zs.back();
+        }
         else if (a == "--step")     p.step   = (float)atof(next());
         else if (a == "--slab")     p.lens_half_extent = (float)atof(next());
         else if (a == "--eps")      eps      = (float)atof(next());
@@ -129,10 +170,15 @@ static int run(int argc, char** argv, int rank, int nproc)
         else if (a == "-h" || a == "--help") { if (rank == 0) usage(); return 0; }
         else { fprintf(stderr, "unknown option %s\n", a.c_str()); usage(); return 2; }
     }
-    if (p.width <= 0 || p.height <= 0 || p.step <= 0.f || p.z_src <= p.obs_pos.z) {
+    if (p.width <= 0 || p.height <= 0 || p.step <= 0.f || p.z_srcs[0] <= p.obs_pos.z) {
         fprintf(stderr, "invalid width/height/step/z-src\n");
         return 2;
     }
+    for (int j = 1; j < p.n_src; ++j)
+        if (p.z_srcs[j] < p.z_srcs[j - 1]) {
+            fprintf(stderr, "--z-src planes must be listed nearest first\n");
+            return 2;
+        }
     if (p.ss < 1 || p.ss > 8) {
         fprintf(stderr, "--ss must be between 1 and 8\n");
         return 2;
@@ -154,12 +200,25 @@ static int run(int argc, char** argv, int rank, int nproc)
         if (pts.size() == 0) { fprintf(stderr, "PLY has no vertices\n"); return 1; }
 
         const float shift = absolute ? 0.f : p.z_lens;
-        const float kp    = (k_point > 0.f) ? k_point : k_total / (float)pts.size();
-        if (k_point > 0.f) k_total = k_point * (float)pts.size();
 
         hm.x = pts.x; hm.y = pts.y; hm.z = pts.z;
         for (float& z : hm.z) z += shift;
-        hm.k.assign(pts.size(), kp);
+
+        if (k_point > 0.f) {                       // explicit per-point strength wins
+            hm.k.assign(pts.size(), k_point);
+            k_total = k_point * (float)pts.size();
+        } else if (!pts.k.empty()) {               // per-vertex k from the PLY (multi-lens scenes)
+            double sum = 0;
+            for (float k : pts.k) {
+                if (!(k >= 0.f) || !std::isfinite(k)) { fprintf(stderr, "PLY: vertex k must be >= 0\n"); return 1; }
+                sum += k;
+            }
+            if (!(sum > 0)) { fprintf(stderr, "PLY: vertex k values sum to zero\n"); return 1; }
+            hm.k = pts.k;
+            k_total = (float)sum;
+        } else {                                   // equal mass per point
+            hm.k.assign(pts.size(), k_total / (float)pts.size());
+        }
     }
 
     // ---- derived params ----
@@ -174,14 +233,20 @@ static int run(int argc, char** argv, int rank, int nproc)
     if (p.lens_half_extent < 0.f) p.lens_half_extent = (float)fmax(40.0, zext + 2.0);
     if (p.max_steps <= 0) p.max_steps = (int)ceil(2.0 * (p.z_src - p.obs_pos.z) / p.step) + 16;
 
-    // Point-lens Einstein angle for the whole mass at its centroid:
+    // Point-lens Einstein angle for the whole mass at its centroid, for each source plane:
     //   theta_E^2 = k * D_ls / (D_l * D_s)
-    double D_l = cz - p.obs_pos.z, D_s = p.z_src - p.obs_pos.z, D_ls = p.z_src - cz;
-    double theta_E = (D_l > 0 && D_ls > 0) ? sqrt(k_total * D_ls / (D_l * D_s)) : 0.0;
+    // (an estimate only when the masses are spread in depth; the tracer itself is exact)
+    const int nsrc = p.n_src;
+    std::vector<double> theta_E_pl(nsrc);
+    for (int j = 0; j < nsrc; ++j) {
+        double D_l = cz - p.obs_pos.z, D_s = p.z_srcs[j] - p.obs_pos.z, D_ls = p.z_srcs[j] - cz;
+        theta_E_pl[j] = (D_l > 0 && D_ls > 0) ? sqrt(k_total * D_ls / (D_l * D_s)) : 0.0;
+    }
+    const double theta_E = theta_E_pl[nsrc - 1];   // farthest plane
 
     size_t n  = (size_t)p.width * p.height;          // pixels
     size_t nn = (size_t)p.ss * p.ss;                 // rays per pixel
-    size_t ns = n * nn;                              // rays (= src-map entries)
+    size_t ns = n * nn;                              // rays (= src-map entries per plane)
 
 #ifdef USE_MPI
     // MPI_Gatherv counts/displacements are ints (src-map: 2 floats per ray, image: 4 bytes per pixel)
@@ -199,8 +264,9 @@ static int run(int argc, char** argv, int rank, int nproc)
 
     int ndev; CUDA_CHECK(cudaGetDeviceCount(&ndev));   // GPUs visible to this rank
 
-    // host buffers for this rank's rows only (row 0 of the buffer = global row rrow0)
-    float2* l_src = (float2*)malloc(std::max(rns, (size_t)1) * sizeof(float2));
+    // host buffers for this rank's rows only (row 0 of the buffer = global row rrow0).
+    // src-map: one block of rns rays per source plane, nearest plane first.
+    float2* l_src = (float2*)malloc(std::max(rns * nsrc, (size_t)1) * sizeof(float2));
     uchar4* l_img = nullptr;
     if (!l_src) { fprintf(stderr, "rank %d: out of host memory for %zu rays\n", rank, rns); return 1; }
 #if LENS_PREVIEW
@@ -221,7 +287,7 @@ static int run(int argc, char** argv, int rank, int nproc)
         size_t strip_rays = (size_t)nrows * p.width * nn;
         size_t strip_pix  = (size_t)nrows * p.width;
         float2* d_src = nullptr;  uchar4* d_img = nullptr;
-        CUDA_CHECK(cudaMalloc(&d_src, strip_rays * sizeof(float2)));
+        CUDA_CHECK(cudaMalloc(&d_src, std::max(strip_rays * nsrc, (size_t)1) * sizeof(float2)));
 #if LENS_PREVIEW
         CUDA_CHECK(cudaMalloc(&d_img, strip_pix * sizeof(uchar4)));
 #endif
@@ -240,7 +306,9 @@ static int run(int argc, char** argv, int rank, int nproc)
         fprintf(stderr, "rank %d/%d (%s) thread %d: device %d, rows [%d, %d), %.3f ms\n",
                 rank, nproc, host, tid, dev_used, row0, row0 + nrows, kernel_ms);
 
-        CUDA_CHECK(cudaMemcpy(l_src + off * nn, d_src, strip_rays * sizeof(float2), cudaMemcpyDeviceToHost));
+        for (int j = 0; j < nsrc; ++j)   // plane j: strip block j -> rank block j
+            CUDA_CHECK(cudaMemcpy(l_src + j * rns + off * nn, d_src + j * strip_rays,
+                                  strip_rays * sizeof(float2), cudaMemcpyDeviceToHost));
 #if LENS_PREVIEW
         CUDA_CHECK(cudaMemcpy(l_img + off, d_img, strip_pix * sizeof(uchar4), cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaFree(d_img));
@@ -264,15 +332,17 @@ static int run(int argc, char** argv, int rank, int nproc)
             dsp_img[r] = r0 * p.width * 4;
         }
         if (rank == 0) {
-            h_src = (float2*)malloc(ns * sizeof(float2));
+            h_src = (float2*)malloc(ns * nsrc * sizeof(float2));
             if (!h_src) { fprintf(stderr, "out of host memory for %zu rays\n", ns); MPI_Abort(MPI_COMM_WORLD, 1); }
 #if LENS_PREVIEW
             h_img = (uchar4*)malloc(n * sizeof(uchar4));
             if (!h_img) { fprintf(stderr, "out of host memory for %zu pixels\n", n); MPI_Abort(MPI_COMM_WORLD, 1); }
 #endif
         }
-        MPI_Gatherv(l_src, cnt_src[rank], MPI_FLOAT, h_src, cnt_src.data(), dsp_src.data(),
-                    MPI_FLOAT, 0, MPI_COMM_WORLD);
+        for (int j = 0; j < nsrc; ++j)   // one gather per source plane (displacements are per plane)
+            MPI_Gatherv(l_src + j * rns, cnt_src[rank], MPI_FLOAT,
+                        rank == 0 ? h_src + j * ns : nullptr, cnt_src.data(), dsp_src.data(),
+                        MPI_FLOAT, 0, MPI_COMM_WORLD);
 #if LENS_PREVIEW
         MPI_Gatherv(l_img, cnt_img[rank], MPI_UNSIGNED_CHAR, h_img, cnt_img.data(), dsp_img.data(),
                     MPI_UNSIGNED_CHAR, 0, MPI_COMM_WORLD);
@@ -288,17 +358,20 @@ static int run(int argc, char** argv, int rank, int nproc)
     }
 #endif
 
-    size_t hits = 0;   // rays that reached the source plane
-    for (size_t i = 0; i < ns; ++i) if (h_src[i].x == h_src[i].x) ++hits;   // NaN = miss
+    std::vector<size_t> hits_pl(nsrc, 0);   // rays that reached each source plane
+    for (int j = 0; j < nsrc; ++j)
+        for (size_t i = 0; i < ns; ++i) if (h_src[j * ns + i].x == h_src[j * ns + i].x) ++hits_pl[j];   // NaN = miss
+    const size_t hits = hits_pl[nsrc - 1];   // farthest plane
 
     if (!src_map_path.empty()) {
         FILE* f = fopen(src_map_path.c_str(), "wb");
         if (!f) { perror("src-map"); return 1; }
-        fwrite(h_src, sizeof(float2), ns, f);   // float2 = {x, y}, packed, little-endian on x86
+        fwrite(h_src, sizeof(float2), ns * nsrc, f);   // float2 = {x, y}, packed, little-endian on x86
         fclose(f);
     }
 
-    float2 c = h_src[((size_t)(p.height / 2) * p.width + (p.width / 2)) * nn];   // its first sub-sample
+    // centre pixel's first sub-sample, on the farthest plane
+    float2 c = h_src[(size_t)(nsrc - 1) * ns + ((size_t)(p.height / 2) * p.width + (p.width / 2)) * nn];
     printf("center pixel hits source plane at (%f, %f)\n", c.x, c.y);
 
 #if LENS_PREVIEW
@@ -306,13 +379,25 @@ static int run(int argc, char** argv, int rank, int nproc)
     free(h_img);
 #endif
 
-    // machine-readable summary (last line)
+    // per-plane lists for the summary
+    std::string zs_json, th_json, hits_json;
+    for (int j = 0; j < nsrc; ++j) {
+        char b[64];
+        const char* sep = j ? ", " : "";
+        snprintf(b, sizeof b, "%s%g", sep, p.z_srcs[j]);     zs_json   += b;
+        snprintf(b, sizeof b, "%s%g", sep, theta_E_pl[j]);   th_json   += b;
+        snprintf(b, sizeof b, "%s%zu", sep, hits_pl[j]);     hits_json += b;
+    }
+
+    // machine-readable summary (last line). z_src, theta_E and hits refer to the farthest plane.
     printf("{\"n_masses\": %d, \"k_total\": %g, \"k_point\": %g, \"width\": %d, \"height\": %d, "
            "\"fov_y\": %g, \"z_lens\": %g, \"z_src\": %g, \"slab\": %g, \"step\": %g, \"eps\": %g, "
            "\"centroid\": [%g, %g, %g], \"theta_E\": %g, \"ss\": %d, \"hits\": %zu, \"rays\": %zu, \"pixels\": %zu, "
+           "\"n_src\": %d, \"z_srcs\": [%s], \"theta_E_planes\": [%s], \"hits_planes\": [%s], "
            "\"kernel_ms\": %.3f}\n",
            hm.size(), k_total, hm.k[0], p.width, p.height, p.fov_y, p.z_lens, p.z_src,
-           p.lens_half_extent, p.step, eps, cx, cy, cz, theta_E, p.ss, hits, ns, n, kernel_ms);
+           p.lens_half_extent, p.step, eps, cx, cy, cz, theta_E, p.ss, hits, ns, n,
+           nsrc, zs_json.c_str(), th_json.c_str(), hits_json.c_str(), kernel_ms);
 
     free(h_src);
     return 0;

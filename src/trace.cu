@@ -10,6 +10,11 @@
 // src_map layout (pixel-major): pixel i (row-major from the top-left) owns entries
 // i*N*N ... i*N*N + N*N - 1, sub-sample index = sy*N + sx (sy counted from the top).
 // For N = 1 this is exactly one entry per pixel.
+//
+// Multi-plane lensing: with p.n_src source planes the map holds n_src such blocks,
+// nearest plane first (plane-major). Block j starts at j * (width * nrows * N * N).
+// A ray records where it crosses each plane and keeps marching, so every mass
+// between the observer and a plane bends the light from that plane, whatever its depth.
 
 // modified to calculate for one strip of image rows
 __global__ void trace_kernel(Params p, Masses m, float2* src_map, int row0, int nrows)
@@ -47,33 +52,37 @@ __global__ void trace_kernel(Params p, Masses m, float2* src_map, int row0, int 
     r.pos = p.obs_pos;
     r.dir = normalize(make_float3(u, v, 1.0f));
 
-    // march loop
-    // marks when ray hits source plane
-    float2 hit_xy = make_float2(NAN, NAN);
+    // march loop; pl = next source plane to reach
+    const size_t plane_stride = (size_t)p.width * nrows * N * N;   // rays in this strip
+    int pl = 0;
 
-    for (int i = 0; i < p.max_steps; ++i) {
+    for (int i = 0; i < p.max_steps && pl < p.n_src; ++i) {
         // dont worry about rays that move in opposite directions, does nothing right now
         if (r.dir.z <= 1e-6f) break;
 
-        float dist_to_plane = (p.z_src - r.pos.z) / r.dir.z;
+        float dist_to_plane = (p.z_srcs[pl] - r.pos.z) / r.dir.z;
         // if source plane is within one step distance-wise, do not overshoot
         // equate directly to the distance between ray and plane
         if (dist_to_plane <= p.step) {
             float3 q = r.pos + r.dir * dist_to_plane;
-            hit_xy = make_float2(q.x, q.y);
-            break;
+            src_map[pl * plane_stride + idx] = make_float2(q.x, q.y);
+            ++pl;
+            continue;   // ray stays put; next iteration aims at the next (farther) plane
         }
         // integrate and update ray position based on calculated direction
         integrate_step(r, p, m, p.step);
         r.pos = r.pos + r.dir * p.step;
     }
 
-    // write output (NaN = ray never reached the source plane)
-    src_map[idx] = hit_xy;
+    // planes this ray never reached (NaN = lost)
+    for (; pl < p.n_src; ++pl)
+        src_map[pl * plane_stride + idx] = make_float2(NAN, NAN);
 }
 
 #if LENS_PREVIEW
 // Preview image: average the shaded colour of each pixel's N x N rays (lost ray = black).
+// With several source planes the preview shows the nearest one (block 0 of src_map);
+// the builder composites all planes in the browser.
 
 // modified to compute for a strip of rows
 __global__ void resolve_kernel(Params p, const float2* src_map, uchar4* image, int row0, int nrows)

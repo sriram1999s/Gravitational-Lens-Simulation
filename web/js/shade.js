@@ -17,15 +17,40 @@ MB.PATTERNS = {
   image:   { label: 'Uploaded image',    sizeLabel: 'Image width' },
 };
 
-MB.shade = {
-  pattern: 'galaxy',
-  cmap: 'magma',
-  reverse: false,
-  size: null,        // null = automatic from the render's geometry
-  sx: 0, sy: 0,      // pattern centre on the source plane
-  grid: false,
-  image: null,       // uploaded source picture: { w, h, data (RGBA), name }
+/**
+ * Source planes (multi-plane lensing). Each plane is a flat source at distance z
+ * from the observer with its own pattern settings:
+ *   { id, z, visible, pattern, cmap, reverse, size, sx, sy, grid, image }
+ * The engine records where each ray crosses every plane; the lensed image adds
+ * the light of all visible planes (sources are treated as optically thin).
+ */
+MB.MAX_SOURCES = 4;                                  // must match MAX_SRC_PLANES in src/common.cuh
+MB.SOURCE_CMAPS = ['magma', 'viridis', 'plasma', 'cividis'];   // default colormap per new plane
+let nextSourceId = 1;
+
+MB.makeSource = function (z, cmap = 'magma') {
+  return {
+    id: nextSourceId++,
+    z,
+    visible: true,     // included in the lensed image
+    pattern: 'galaxy',
+    cmap,
+    reverse: false,
+    size: null,        // null = automatic from the render's geometry
+    sx: 0, sy: 0,      // pattern centre on the source plane
+    grid: false,
+    image: null,       // uploaded source picture: { w, h, data (RGBA), name }
+  };
 };
+
+MB.sources = [MB.makeSource(100)];
+MB.activeSource = 0;   // index into MB.sources of the plane being edited
+
+/** The source plane being edited (pattern controls, source/magnification views). */
+Object.defineProperty(MB, 'shade', {
+  get() { return MB.sources[Math.min(MB.activeSource, MB.sources.length - 1)]; },
+  configurable: true,
+});
 
 /** Longest side an uploaded image is kept at (bounds memory and shading time). */
 MB.SOURCE_IMAGE_MAX = 2048;
@@ -67,9 +92,23 @@ MB.autoShadeSize = function (pattern, st) {
   }
 };
 
-MB.shadeSize = function () {
-  const st = (MB.lens.last && MB.lens.last.stats) || {};
-  return MB.shade.size != null ? MB.shade.size : MB.autoShadeSize(MB.shade.pattern, st);
+/**
+ * Render stats as seen from one source plane: z_src and theta_E refer to that plane,
+ * so every function written for a single plane works per plane unchanged.
+ * Before the first render (or for a plane added since) it falls back to the plane's own z.
+ */
+MB.planeStats = function (S = MB.shade) {
+  const res = MB.lens && MB.lens.last, st = (res && res.stats) || {};
+  const i = res && res.planes ? res.planes.indexOf(S) : -1;
+  if (i < 0) return Object.assign({}, st, { z_src: S.z, theta_E: null });
+  return Object.assign({}, st, {
+    z_src: (st.z_srcs && st.z_srcs[i]) ?? st.z_src,
+    theta_E: (st.theta_E_planes && st.theta_E_planes[i]) ?? st.theta_E,
+  });
+};
+
+MB.shadeSize = function (S = MB.shade) {
+  return S.size != null ? S.size : MB.autoShadeSize(S.pattern, MB.planeStats(S));
 };
 
 /** Decode the base64 float32 map once per render. */
@@ -82,14 +121,14 @@ MB.decodeSrcMap = function (b64) {
 };
 
 /**
- * Shader for the current pattern settings: f(x, y, out) writes r, g, b (0..255)
- * for source-plane point (x, y) into out[0..2]. NaN (ray lost) gives black.
+ * Shader for one source plane's pattern settings (default: the plane being edited):
+ * f(x, y, out) writes r, g, b (0..255) for source-plane point (x, y) into out[0..2].
+ * NaN (ray lost) gives black.
  * Shared by the lensed image and the source-plane view, so both always agree.
  */
-MB.makeShader = function () {
-  const S = MB.shade;
+MB.makeShader = function (S = MB.shade) {
   const lut = MB.COLORMAPS[S.cmap] || MB.COLORMAPS.viridis;
-  const size = Math.max(1e-6, MB.shadeSize());
+  const size = Math.max(1e-6, MB.shadeSize(S));
   const sx = S.sx, sy = S.sy;
   const inv2s2 = 1 / (2 * size * size);
   const TWO_PI = 2 * Math.PI;
@@ -175,26 +214,31 @@ function makeImageShader(S, size, gridW) {
 
 /**
  * Paint the lensed image into `canvas` (sized to the render resolution).
- * map: Float32Array of 2·W·H·ss² values (x, y per ray). Pixel-major, row-major
+ * layers: [{ map, shade }], one per visible source plane. Each map is a
+ * Float32Array of 2·W·H·ss² values (x, y per ray). Pixel-major, row-major
  * from the top-left; each pixel's ss × ss sub-samples are consecutive. With
  * super-sampling (ss > 1) a pixel's colour is the average of its rays' colours.
+ * Multi-plane: the planes' light is added (optically thin sources), clamped to 255.
  */
-MB.paintLensed = function (canvas, map, W, H, ss = 1) {
-  const shade = MB.makeShader(), rgb = [0, 0, 0];
+MB.paintLensed = function (canvas, layers, W, H, ss = 1) {
+  const rgb = [0, 0, 0];
   const nn = ss * ss, inv = 1 / nn;
   canvas.width = W; canvas.height = H;
   const g = canvas.getContext('2d');
   const img = g.createImageData(W, H);
-  const px = img.data;
-  for (let i = 0, n = W * H; i < n; i++) {
-    let r = 0, gg = 0, b = 0;
-    for (let s = i * nn, e = s + nn; s < e; s++) {
-      shade(map[2 * s], map[2 * s + 1], rgb);
-      r += rgb[0]; gg += rgb[1]; b += rgb[2];
+  const px = img.data;   // Uint8ClampedArray: sums above 255 clamp
+  for (const { map, shade } of layers) {
+    for (let i = 0, n = W * H; i < n; i++) {
+      let r = 0, gg = 0, b = 0;
+      for (let s = i * nn, e = s + nn; s < e; s++) {
+        shade(map[2 * s], map[2 * s + 1], rgb);
+        r += rgb[0]; gg += rgb[1]; b += rgb[2];
+      }
+      const o = 4 * i;
+      px[o] += r * inv; px[o + 1] += gg * inv; px[o + 2] += b * inv;
     }
-    const o = 4 * i;
-    px[o] = r * inv; px[o + 1] = gg * inv; px[o + 2] = b * inv; px[o + 3] = 255;
   }
+  for (let o = 3; o < px.length; o += 4) px[o] = 255;
   g.putImageData(img, 0, 0);
 };
 
@@ -218,9 +262,10 @@ MB.srcToPx = (E, Wc, Hc, x, y) => [(x / E.hx + 1) * 0.5 * Wc, (1 - y / E.hy) * 0
 /**
  * The unlensed source pattern, sampled on a Wc × Hc grid over the source window.
  * margin = 1 paints exactly the footprint (used for the 3D source-plane frame).
+ * S: the source plane to paint (default: the one being edited).
  */
-MB.paintSource = function (canvas, st, Wc, Hc, margin = 1.25) {
-  const E = MB.sourceExtent(st, margin), shade = MB.makeShader(), rgb = [0, 0, 0];
+MB.paintSource = function (canvas, st, Wc, Hc, margin = 1.25, S = MB.shade) {
+  const E = MB.sourceExtent(st, margin), shade = MB.makeShader(S), rgb = [0, 0, 0];
   canvas.width = Wc; canvas.height = Hc;
   const g = canvas.getContext('2d');
   const img = g.createImageData(Wc, Hc);

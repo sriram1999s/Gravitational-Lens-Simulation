@@ -32,10 +32,11 @@ MB.SUPERSAMPLING = { '1× (off)': 1, '2×2': 2, '3×3': 3, '4×4': 4 };
 /** Most rays (width · height · ss²) the server accepts in one render (server/app.py MAX_RAYS). */
 MB.MAX_RAYS = 1 << 24;
 
+/** Strength k = 4GM/c² given to a new component. */
+MB.DEFAULT_K = 0.25;
+
 MB.lens = {
-  kTotal: 0.25,
-  zLens: 50,
-  zSrc: 100,
+  zLens: 50,            // builder origin sits this far from the observer (source planes: MB.sources)
   fov: 0.4,
   viewAz: 0,            // degrees, rotation of the line of sight about the vertical (y) axis
   viewEl: 0,            // degrees, elevation of the line of sight
@@ -50,8 +51,9 @@ MB.lens = {
   backend: 'unknown',   // 'ok' | 'nobin' | 'offline' | 'unknown'
   backendMsg: '',
   busy: false,
-  last: null,           // server response { image, src_map, stats }
-  lastMap: null         // decoded Float32Array of the source-plane hits
+  last: null,           // server response { image, src_map, stats, planes, lenses }
+  lastMap: null,        // decoded Float32Array of the source-plane hits (all planes)
+  lastMaps: null        // lastMap split per source plane, nearest first
 };
 
 /* ── View direction ─────────────────────────────────────────── */
@@ -89,50 +91,121 @@ MB.useCameraView = function () {
   MB.renderUI();
 };
 
-/* ── Predictions ────────────────────────────────────────────── */
+/* ── Source planes ──────────────────────────────────────────── */
 
-/** Mass centroid (equal mass per point), in builder coords and camera frame. */
+/** Source planes nearest first (the order the engine records them in). */
+MB.sortedSources = function () {
+  return MB.sources.slice().sort((a, b) => a.z - b.z);
+};
+
+/** Distance of the farthest source plane. */
+MB.farthestSourceZ = function () {
+  return Math.max(...MB.sources.map(s => s.z));
+};
+
+/** Add a source plane halfway between the lens and the nearest plane (or behind the farthest). */
+MB.addSource = function () {
+  if (MB.sources.length >= MB.MAX_SOURCES) return;
+  const zs = MB.sortedSources().map(s => s.z);
+  const L = MB.lens, near = zs[0];
+  const z = near > L.zLens + 2 ? Math.round((L.zLens + near) / 2) : Math.round(zs[zs.length - 1] + 25);
+  MB.sources.push(MB.makeSource(z, MB.SOURCE_CMAPS[MB.sources.length % MB.SOURCE_CMAPS.length]));
+  MB.activeSource = MB.sources.length - 1;
+};
+
+MB.removeSource = function (i) {
+  if (MB.sources.length <= 1) return;
+  const active = MB.shade;
+  MB.sources.splice(i, 1);
+  const j = MB.sources.indexOf(active);
+  MB.activeSource = j >= 0 ? j : Math.min(i, MB.sources.length - 1);
+};
+
+/* ── Lenses and predictions ─────────────────────────────────── */
+
+/**
+ * Visible components as lenses: strength k, centre in the engine frame
+ * (camera frame, z measured from the observer), distance D_l, colour.
+ */
+MB.lensList = function (B = MB.viewBasis()) {
+  const L = MB.lens, out = [];
+  MB.state.components.forEach((c, idx) => {
+    if (!c.visible) return;
+    const cam = MB.toCamera(c.cx, c.cy, c.cz, B);
+    cam[2] += L.zLens;
+    out.push({ idx, name: MB.TYPES[c.type].name, color: MB.COLORS[idx % MB.COLORS.length],
+               k: c.k ?? MB.DEFAULT_K, n: c.numPoints, pos: cam, Dl: cam[2] });
+  });
+  return out;
+};
+
+/** Point-lens Einstein angle of strength k at D_l for a source at D_s (null if not in between). */
+MB.einsteinAngle = function (k, Dl, Ds) {
+  return Dl > 0 && Ds > Dl ? Math.sqrt(k * (Ds - Dl) / (Dl * Ds)) : null;
+};
+
+/** Mass centroid (weighted by k), in builder coords and camera frame. */
 MB.massCentroid = function () {
-  let n = 0, x = 0, y = 0, z = 0;
+  let kSum = 0, n = 0, x = 0, y = 0, z = 0;
   for (const c of MB.state.components) {
     if (!c.visible) continue;
-    n += c.numPoints; x += c.cx * c.numPoints; y += c.cy * c.numPoints; z += c.cz * c.numPoints;
+    const k = c.k ?? MB.DEFAULT_K;
+    n += c.numPoints; kSum += k; x += c.cx * k; y += c.cy * k; z += c.cz * k;
   }
-  if (!n) return { n: 0, x: 0, y: 0, z: 0, cam: [0, 0, 0] };
-  x /= n; y /= n; z /= n;
-  return { n, x, y, z, cam: MB.toCamera(x, y, z) };
+  if (!kSum) return { n, k: 0, x: 0, y: 0, z: 0, cam: [0, 0, 0] };
+  x /= kSum; y /= kSum; z /= kSum;
+  return { n, k: kSum, x, y, z, cam: MB.toCamera(x, y, z) };
 };
 
 /**
- * Point-lens prediction for the whole mass at its centroid.
+ * Point-lens predictions for the farthest source plane:
  *   θ_E² = k · D_ls / (D_l · D_s),   b_E = D_l · θ_E
+ * `thetaE`/`bE` treat all the mass as one lens at the centroid; `lenses` gives
+ * each component on its own (multi-plane: each lens at its own distance).
  */
 MB.lensPrediction = function () {
   const L = MB.lens, c = MB.massCentroid();
-  const Dl = L.zLens + c.cam[2], Ds = L.zSrc, Dls = L.zSrc - Dl;
-  if (Dl <= 0 || Dls <= 0) return null;
-  const thetaE = Math.sqrt(L.kTotal * Dls / (Dl * Ds));
+  const Ds = MB.farthestSourceZ();
+  const lenses = MB.lensList().map(l => {
+    const thetaE = MB.einsteinAngle(l.k, l.Dl, Ds);
+    return Object.assign(l, { thetaE, bE: thetaE ? l.Dl * thetaE : null });
+  });
+  const Dl = L.zLens + c.cam[2];
+  const thetaE = c.k ? MB.einsteinAngle(c.k, Dl, Ds) : null;
   const [W, H] = MB.RESOLUTIONS[L.res];
-  // rays × masses × steps inside the default ±40 gravity slab
   const rays = W * H * L.ss * L.ss;
-  const pairs = c.n * rays * Math.ceil(80 / L.step);
-  return { thetaE, bE: Dl * thetaE, Dl, Ds, Dls, n: c.n, rays, pairs };
+  // rays × masses × steps inside the gravity slab (±max(40, depth spread) around the lens centre)
+  const spread = Math.max(0, ...lenses.map(l => Math.abs(l.Dl - L.zLens) + 2));
+  const pairs = c.n * rays * Math.ceil(2 * Math.max(40, spread) / L.step);
+  return { thetaE, bE: thetaE ? Dl * thetaE : null, Dl, Ds, n: c.n, k: c.k, lenses, rays, pairs };
 };
 
 /** Warnings that predict inaccurate or slow renders. */
 MB.lensWarnings = function () {
   const L = MB.lens, pr = MB.lensPrediction(), w = [];
-  if (L.zSrc <= L.zLens) w.push('Source plane must be behind the lens.');
+  const nPlanes = MB.sources.length, Ds = pr.Ds;
+  if (Ds <= L.zLens) w.push('The farthest source plane must be behind the lens centre.');
   const [W, H] = MB.RESOLUTIONS[L.res];
-  if (W * H * L.ss * L.ss > MB.MAX_RAYS)
-    w.push(`${L.res} at ${L.ss}×${L.ss} super-sampling is over the ${(MB.MAX_RAYS / 1e6).toFixed(1)} M ray limit. Lower the resolution or the super-sampling.`);
-  if (!pr) { w.push('Mass centroid is not between observer and source.'); return w; }
-  if (L.step > pr.bE / 3)
-    w.push(`Step ${L.step} is coarse for an Einstein radius of ${pr.bE.toFixed(2)} units — use ≤ ${(pr.bE / 3).toPrecision(2)} for accurate rings.`);
-  if (L.eps > pr.bE / 5)
-    w.push(`Softening ${L.eps} is large relative to the Einstein radius (${pr.bE.toFixed(2)}).`);
-  if (pr.thetaE > 0.1)
-    w.push(`Strong bending (θ_E = ${pr.thetaE.toFixed(3)} rad): thin-lens predictions are only approximate here.`);
+  if (W * H * L.ss * L.ss * nPlanes > MB.MAX_RAYS)
+    w.push(`${L.res} at ${L.ss}×${L.ss} super-sampling with ${nPlanes} source plane${nPlanes > 1 ? 's' : ''} is over the ` +
+           `${(MB.MAX_RAYS / 1e6).toFixed(1)} M ray-hit limit. Lower the resolution, the super-sampling or the number of planes.`);
+  if (!pr.lenses.length) { w.push('Add a visible component to act as the lens.'); return w; }
+  for (const l of pr.lenses) {
+    if (l.Dl <= 0) w.push(`${l.name} is behind the observer and will not lens anything.`);
+    else if (l.Dl >= Ds) w.push(`${l.name} is behind the farthest source plane and will not lens anything.`);
+  }
+  if (!pr.thetaE && pr.lenses.length === 1) { w.push('Mass centroid is not between observer and source.'); return w; }
+  // accuracy is set by the smallest Einstein radius present
+  const bE = Math.min(...pr.lenses.map(l => l.bE).filter(Boolean), pr.bE || Infinity);
+  if (isFinite(bE)) {
+    if (L.step > bE / 3)
+      w.push(`Step ${L.step} is coarse for an Einstein radius of ${bE.toFixed(2)} units — use ≤ ${(bE / 3).toPrecision(2)} for accurate rings.`);
+    if (L.eps > bE / 5)
+      w.push(`Softening ${L.eps} is large relative to the Einstein radius (${bE.toFixed(2)}).`);
+  }
+  const tMax = Math.max(pr.thetaE || 0, ...pr.lenses.map(l => l.thetaE || 0));
+  if (tMax > 0.1)
+    w.push(`Strong bending (θ_E = ${tMax.toFixed(3)} rad): thin-lens predictions are only approximate here.`);
   if (pr.pairs > 2e12)
     w.push(`~${(pr.pairs / 1e12).toFixed(1)}×10¹² ray–mass interactions: expect a long render. Lower resolution or point count.`);
   return w;
@@ -170,6 +243,12 @@ MB.renderLens = async function () {
   const ply = MB.buildPLY(MB.state.components, MB.state.seed, (x, y, z) => MB.toCamera(x, y, z, B));
   if (!/element vertex [1-9]/.test(ply)) { MB.toast('Add a visible component first'); return; }
 
+  // snapshot what this render is made of, so later edits don't mislabel the result
+  const planes = MB.sortedSources();
+  const lenses = MB.lensList(B);
+  const kTotal = lenses.reduce((s, l) => s + l.k, 0);
+  if (!(kTotal > 0)) { MB.toast('Give at least one component a mass k > 0'); return; }
+
   L.busy = true; MB.renderUI();
   MB.showResultPanel({ loading: true });
   try {
@@ -178,8 +257,9 @@ MB.renderLens = async function () {
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         ply,
-        params: { k_total: L.kTotal, width: W, height: H, ss: L.ss, fov: L.fov, z_lens: L.zLens,
-                  z_src: L.zSrc, step: L.step, eps: L.eps, checker: L.checker }
+        params: { k_total: kTotal, width: W, height: H, ss: L.ss, fov: L.fov, z_lens: L.zLens,
+                  z_src: planes[planes.length - 1].z, z_srcs: planes.map(s => s.z),
+                  step: L.step, eps: L.eps, checker: L.checker }
       })
     });
     const j = await r.json().catch(() => ({}));
@@ -190,8 +270,16 @@ MB.renderLens = async function () {
     }
     j.stats = j.stats || {};
     j.stats.view = { az: L.viewAz, el: L.viewEl };
+    const map = MB.decodeSrcMap(j.src_map);
+    // one block of 2·rays floats per source plane, nearest first
+    const per = 2 * W * H * L.ss * L.ss;
+    const nPl = map ? Math.round(map.length / per) : 0;
+    j.planes = planes.slice(0, Math.max(1, nPl));   // an older engine returns one plane only
+    j.lenses = lenses;
     L.last = j;
-    L.lastMap = MB.decodeSrcMap(j.src_map);
+    L.lastMap = map;
+    L.lastMaps = map ? j.planes.map((_, i) => map.subarray(i * per, (i + 1) * per)) : null;
+    if (map && !j.planes.includes(MB.shade)) MB.activeSource = MB.sources.indexOf(j.planes[j.planes.length - 1]);
     MB.showResultPanel({ result: j });
   } catch (e) {
     MB.showResultPanel({ error: String(e.message || e) });
@@ -228,8 +316,18 @@ MB.showResultPanel = function (state) {
     panel.querySelector('.mb-result-err').textContent = state.error;
   } else {
     const hasMap = !!MB.lens.lastMap;
+    const planes = state.result.planes || [];
+    const zs = (state.result.stats || {}).z_srcs || [];
+    const planeTabs = hasMap && planes.length > 1
+      ? `<div class="mb-seg mb-seg-planes" id="mb-res-plane" title="Source plane the pattern controls, source view and magnification view refer to">
+          ${planes.map((S, i) => {
+            const idx = MB.sources.indexOf(S);
+            return `<button data-src="${idx}"${idx < 0 ? ' disabled' : ''}>Plane ${i + 1} · D ${+(zs[i] ?? S.z).toFixed(1)}</button>`;
+          }).join('')}
+        </div>` : '';
     panel.innerHTML = head + `
       <div class="mb-result-body">
+        ${planeTabs}
         ${hasMap ? `<div class="mb-seg" id="mb-res-view">
             <button data-view="lensed">Lensed</button>
             <button data-view="source">Source plane</button>
@@ -265,6 +363,12 @@ MB.showResultPanel = function (state) {
     fillStats(panel, state.result.stats || {});
   }
 
+  panel.querySelectorAll('#mb-res-plane button').forEach(b => {
+    const idx = +b.dataset.src;
+    b.classList.toggle('active', idx === MB.activeSource);
+    b.onclick = () => { if (idx >= 0) { MB.activeSource = idx; MB.renderUI(); MB.refreshResultPanel(); } };
+  });
+
   panel.querySelector('#mb-res-close').onclick = () => { panel.hidden = true; };
   panel.querySelector('#mb-res-size').onclick = () => {
     panel.classList.toggle('large');
@@ -272,8 +376,16 @@ MB.showResultPanel = function (state) {
   };
 };
 
+/** Rebuild the result panel (e.g. after the edited source plane changes), if it shows a result. */
+MB.refreshResultPanel = function () {
+  const panel = document.getElementById('mb-result');
+  if (panel && !panel.hidden && MB.lens.last && MB.lens.lastMap && !MB.lens.busy)
+    MB.showResultPanel({ result: MB.lens.last });
+};
+
 function shadeControls() {
   const S = MB.shade;
+  const multi = ((MB.lens.last && MB.lens.last.planes) || []).length > 1;
   const pat = Object.entries(MB.PATTERNS)
     .map(([k, p]) => `<option value="${k}"${k === S.pattern ? ' selected' : ''}>${p.label}</option>`).join('');
   const maps = Object.keys(MB.COLORMAPS)
@@ -302,6 +414,7 @@ function shadeControls() {
         <label class="mb-check"><input type="checkbox" id="mb-sh-reverse" ${S.reverse ? 'checked' : ''}>Reverse</label>
         <label class="mb-check"><input type="checkbox" id="mb-sh-grid" ${S.grid ? 'checked' : ''}>Grid</label>
         <label class="mb-check"><input type="checkbox" id="mb-res-ring" ${MB.lens.showRing ? 'checked' : ''}>Einstein ring</label>
+        ${multi ? `<label class="mb-check" title="Include this plane's light in the lensed image"><input type="checkbox" id="mb-sh-visible" ${S.visible !== false ? 'checked' : ''}>Show plane</label>` : ''}
         <button class="mb-btn mb-btn-sm" id="mb-sh-save">Save PNG</button>
       </div>
     </div>`;
@@ -359,6 +472,7 @@ function bindShadeControls(panel) {
   $('mb-sh-reverse').onchange = e => { S.reverse = e.target.checked; MB.repaintLensed(); };
   $('mb-sh-grid').onchange = e => { S.grid = e.target.checked; MB.repaintLensed(); };
   $('mb-res-ring').onchange = e => { MB.lens.showRing = e.target.checked; MB.drawOverlay(); };
+  if ($('mb-sh-visible')) $('mb-sh-visible').onchange = e => { S.visible = e.target.checked; MB.repaintLensed(); MB.renderUI(); };
 
   // View switch: lensed image / source plane / magnification
   const segs = panel.querySelectorAll('#mb-res-view button');
@@ -374,7 +488,7 @@ function bindShadeControls(panel) {
 
   // Click on a source-plane view → move the source pattern there
   $('mb-res-src').onclick = e => {
-    const E = MB.sourceExtent(MB.lens.last.stats), rc = e.currentTarget.getBoundingClientRect();
+    const E = MB.sourceExtent(MB.planeStats(S)), rc = e.currentTarget.getBoundingClientRect();
     S.sx = +((2 * (e.clientX - rc.left) / rc.width - 1) * E.hx).toPrecision(3);
     S.sy = +((1 - 2 * (e.clientY - rc.top) / rc.height) * E.hy).toPrecision(3);
     $('mb-sh-sx').value = S.sx; $('mb-sh-sy').value = S.sy;
@@ -387,7 +501,9 @@ function bindShadeControls(panel) {
     cv.toBlob(b => {
       const a = document.createElement('a');
       a.href = URL.createObjectURL(b);
-      a.download = view === 'mag' ? `magnification_${S.cmap}.png`
+      const multi = MB.lens.last.planes && MB.lens.last.planes.length > 1;
+      if (view === 'lensed' && multi) { a.download = 'lensed_multiplane.png'; }
+      else a.download = view === 'mag' ? `magnification_${S.cmap}.png`
                  : `${view === 'source' ? 'source' : 'lensed'}_` +
                    (S.pattern === 'image' && S.image ? `image_${S.image.name.replace(/\.[^.]*$/, '')}` : `${S.pattern}_${S.cmap}`) + '.png';
       document.body.appendChild(a); a.click(); a.remove();
@@ -398,8 +514,11 @@ function bindShadeControls(panel) {
 
 const VIEW_CAPTIONS = {
   lensed: '',
+  lensedMulti: 'Light from every shown source plane, added together. Each plane is lensed by all the mass ' +
+               'in front of it. Dashed circles: each lens\'s own Einstein ring for the selected plane ' +
+               '(a nearer lens shifts and distorts the rings of the lenses behind it).',
   source: 'Unlensed source plane. Orange: field of view without lensing. ' +
-          'White +: source centre. Blue +: lens centre seen on the source plane. Click to move the source.',
+          'White +: source centre. Coloured +: each lens centre seen on this plane. Click to move the source.',
   mag:    'Magnification μ (rays per area vs. no lens), log scale 0.1× (low end of colormap) to 10× (high end). ' +
           'Black: no rays. Bright curves are caustics; a source placed on one gives arcs or rings. Click to move the source.',
 };
@@ -410,17 +529,28 @@ MB.repaintLensed = function () {
   const sv = document.getElementById('mb-res-src');
   const res = MB.lens.last;
   if (!cv || !res || !MB.lens.lastMap || cv.tagName !== 'CANVAS') return;
-  const st = res.stats, view = sv ? MB.lens.resView : 'lensed';
+  const view = sv ? MB.lens.resView : 'lensed';
+  const st = MB.planeStats();                       // stats as seen from the plane being edited
+  const planes = res.planes || [MB.shade];
+  const maps = MB.lens.lastMaps || [MB.lens.lastMap];
+  const pi = planes.indexOf(MB.shade);              // -1: plane added after this render
 
   cv.hidden = view !== 'lensed';
   if (sv) sv.hidden = view === 'lensed';
   const cap = document.getElementById('mb-res-caption');
-  if (cap) { cap.textContent = VIEW_CAPTIONS[view]; cap.hidden = !VIEW_CAPTIONS[view]; }
+  let caption = VIEW_CAPTIONS[view === 'lensed' && planes.length > 1 ? 'lensedMulti' : view];
+  if (view === 'mag' && pi < 0) caption = 'This source plane was added after the last render. Render again to see its magnification.';
+  if (cap) { cap.textContent = caption; cap.hidden = !caption; }
 
-  if (view === 'lensed') MB.paintLensed(cv, MB.lens.lastMap, st.width, st.height, st.ss || 1);
-  else if (view === 'source') MB.paintSource(sv, st, st.width, st.height);
+  if (view === 'lensed') {
+    const layers = planes.map((S, i) => ({ S, map: maps[i] }))
+      .filter(l => l.map && l.S.visible !== false)
+      .map(l => ({ map: l.map, shade: MB.makeShader(l.S) }));
+    MB.paintLensed(cv, layers, st.width, st.height, st.ss || 1);
+  } else if (view === 'source') MB.paintSource(sv, st, st.width, st.height);
   // half resolution: ~6 rays per footprint cell, enough to see caustics without much noise
-  else MB.paintMagnification(sv, MB.lens.lastMap, st, Math.max(32, st.width >> 1), Math.max(24, st.height >> 1));
+  else if (pi >= 0) MB.paintMagnification(sv, maps[pi], st, Math.max(32, st.width >> 1), Math.max(24, st.height >> 1));
+  else { sv.width = st.width; sv.height = st.height; sv.getContext('2d').clearRect(0, 0, sv.width, sv.height); }
   MB.drawOverlay();  if (MB.updateSourceTexture) MB.updateSourceTexture();   // keep the 3D frame in step with the pattern
 };
 
@@ -439,7 +569,7 @@ MB.drawSourceOverlay = function () {
   const ov = document.getElementById('mb-res-overlay');
   const res = MB.lens.last;
   if (!sv || !ov || !res) return;
-  const s = res.stats || {}, E = MB.sourceExtent(s);
+  const s = MB.planeStats(), E = MB.sourceExtent(s);
   const W = sv.clientWidth, H = sv.clientHeight, dpr = window.devicePixelRatio || 1;
   ov.width = W * dpr; ov.height = H * dpr;
   ov.style.width = W + 'px'; ov.style.height = H + 'px';
@@ -461,9 +591,10 @@ MB.drawSourceOverlay = function () {
     g.moveTo(px - r, py); g.lineTo(px + r, py); g.moveTo(px, py - r); g.lineTo(px, py + r);
     g.stroke();
   };
-  if (s.centroid && s.centroid[2] > 0) {
-    const [cx, cy, cz] = s.centroid;            // engine coords (camera frame, z shifted)
-    cross(cx * s.z_src / cz, cy * s.z_src / cz, '#6ec1e4', 8);
+  // each lens centre projected onto this plane along a straight line from the observer
+  for (const l of res.lenses || []) {
+    const [lx, ly, lz] = l.pos;                 // engine coords (camera frame, z from the observer)
+    if (lz > 0 && lz < s.z_src) cross(lx * s.z_src / lz, ly * s.z_src / lz, l.color, 8);
   }
   cross(MB.shade.sx, MB.shade.sy, '#ffffff');
 };
@@ -471,13 +602,22 @@ MB.drawSourceOverlay = function () {
 function fillStats(panel, s) {
   const fmt = (v, d = 3) => (typeof v === 'number' ? (Math.abs(v) >= 1e4 ? v.toExponential(2) : +v.toFixed(d)) : '–');
   const ms = v => (typeof v !== 'number' ? '–' : v >= 1000 ? `${(v / 1000).toFixed(2)} s` : `${v.toFixed(1)} ms`);
+  const res = MB.lens.last || {};
+  const lenses = res.lenses || [];
+  const zs = s.z_srcs || [s.z_src];
+  const hits = s.hits_planes || [s.hits];
+  const pct = h => (h != null ? `${(100 * h / (s.rays || s.pixels)).toFixed(1)}%` : '–');
   const rows = [
     ['Masses', s.n_masses?.toLocaleString()],
     ['k total', fmt(s.k_total, 4)],
+    ['Lenses (components)', lenses.length > 1
+      ? lenses.map(l => `<span style="color:${l.color}">D ${+l.Dl.toFixed(1)}, k ${+l.k.toPrecision(3)}</span>`).join('<br>')
+      : lenses.length ? `D ${+lenses[0].Dl.toFixed(1)}` : '–'],
+    ['Source planes D', zs.map(z => +(+z).toFixed(1)).join(', ')],
     ['View az / el', s.view ? `${s.view.az}° / ${s.view.el}°` : '–'],
-    ['θ_E (pred.)', s.theta_E != null ? `${fmt(s.theta_E, 5)} rad` : '–'],
+    ['θ_E (pred., all mass)', s.theta_E != null ? `${fmt(s.theta_E, 5)} rad` : '–'],
     ['Rays / pixel', s.ss ? `${s.ss * s.ss} (${s.ss}×${s.ss})` : '1'],
-    ['Rays hit source', s.hits != null ? `${(100 * s.hits / (s.rays || s.pixels)).toFixed(1)}%` : '–'],
+    [zs.length > 1 ? 'Rays hit each plane' : 'Rays hit source', hits.map(pct).join(', ')],
     ['GPU kernel', ms(s.kernel_ms)],
     ['Total (incl. upload, I/O)', ms(s.wall_ms)],
   ];
@@ -486,8 +626,9 @@ function fillStats(panel, s) {
 }
 
 /**
- * Dashed circle at the predicted Einstein radius, centred on the mass centroid's
- * image position. Uses the same pixel→ray mapping as trace_kernel.
+ * Dashed circles at the predicted Einstein radius of each lens (component) on its
+ * own, for the selected source plane, centred on that lens's image position.
+ * Uses the same pixel→ray mapping as trace_kernel.
  */
 MB.drawRingOverlay = function () {
   const img = document.getElementById('mb-res-img');
@@ -502,19 +643,27 @@ MB.drawRingOverlay = function () {
   const g = cv.getContext('2d');
   g.setTransform(dpr, 0, 0, dpr, 0, 0);
   g.clearRect(0, 0, W, H);
-  if (!MB.lens.showRing || !s.theta_E || !s.centroid) return;
+  if (!MB.lens.showRing || !s.fov_y) return;
 
   const t = Math.tan(0.5 * s.fov_y), aspect = s.width / s.height;
-  const [cx, cy, cz] = s.centroid;            // engine coords (camera frame, z shifted)
-  const px = (cx / cz / (aspect * t) + 1) * 0.5 * W;
-  const py = (1 - cy / cz / t) * 0.5 * H;
-  const r = Math.tan(s.theta_E) / t * 0.5 * H;
+  const Ds = MB.planeStats().z_src;
+  // one lens: white as before; several: each in its component colour
+  const lenses = (res.lenses || []).map(l => ({ ...l, color: res.lenses.length > 1 ? l.color : '#ffffff' }));
+  if (!res.lenses && s.centroid) lenses.push({ pos: s.centroid, k: s.k_total, color: '#ffffff' });
 
-  g.strokeStyle = '#ffffff';
   g.globalAlpha = 0.8;
   g.lineWidth = 1.5;
-  g.setLineDash([6, 5]);
-  g.beginPath(); g.arc(px, py, r, 0, Math.PI * 2); g.stroke();
-  g.setLineDash([]);
-  g.beginPath(); g.moveTo(px - 5, py); g.lineTo(px + 5, py); g.moveTo(px, py - 5); g.lineTo(px, py + 5); g.stroke();
+  for (const l of lenses) {
+    const [cx, cy, cz] = l.pos;               // engine coords (camera frame, z from the observer)
+    const thetaE = MB.einsteinAngle(l.k, cz, Ds);
+    if (!thetaE) continue;
+    const px = (cx / cz / (aspect * t) + 1) * 0.5 * W;
+    const py = (1 - cy / cz / t) * 0.5 * H;
+    const r = Math.tan(thetaE) / t * 0.5 * H;
+    g.strokeStyle = l.color;
+    g.setLineDash([6, 5]);
+    g.beginPath(); g.arc(px, py, r, 0, Math.PI * 2); g.stroke();
+    g.setLineDash([]);
+    g.beginPath(); g.moveTo(px - 5, py); g.lineTo(px + 5, py); g.moveTo(px, py - 5); g.lineTo(px, py + 5); g.stroke();
+  }
 };

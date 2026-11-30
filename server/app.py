@@ -24,6 +24,7 @@ import subprocess
 import tempfile
 import time
 from pathlib import Path
+from typing import List, Optional
 
 from fastapi import FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
@@ -44,21 +45,25 @@ def _default_bin() -> Path:
 
 LENS_BIN = Path(os.environ.get("LENS_BIN", _default_bin()))
 TIMEOUT = float(os.environ.get("LENS_TIMEOUT", "600"))
-# Rays per render (width * height * ss^2). Every ray goes back to the browser as 8 bytes
-# (~11 bytes base64), so this caps the response at roughly 180 MB.
+# Source-map entries per render (width * height * ss^2 * source planes). Every entry goes
+# back to the browser as 8 bytes (~11 bytes base64), so this caps the response at roughly 180 MB.
 MAX_RAYS = 1 << 24
+MAX_SRC_PLANES = 4   # must match src/common.cuh
 
 app = FastAPI(title="Lens render server")
 
 
 class RenderParams(BaseModel):
-    k_total: float = Field(0.5, gt=0, le=100, description="total 4GM/c^2 in scene units")
+    k_total: float = Field(0.5, gt=0, le=100, description="total 4GM/c^2 in scene units "
+                                                         "(ignored if the PLY has a per-vertex k)")
     width: int = Field(512, ge=16, le=4096)
     height: int = Field(384, ge=16, le=4096)
     ss: int = Field(1, ge=1, le=4, description="super-sampling: ss x ss rays per pixel")
     fov: float = Field(0.4, gt=0.001, lt=3.0, description="vertical FOV, radians")
     z_lens: float = Field(50, gt=0)
     z_src: float = Field(100, gt=0)
+    z_srcs: Optional[List[float]] = Field(None, description="multi-plane lensing: source planes, "
+                                                            "nearest first (overrides z_src)")
     step: float = Field(0.25, gt=0.001, le=10)
     eps: float = Field(0.02, gt=0, le=10, description="softening length")
     checker: float = Field(2.0, gt=0, le=100)
@@ -77,12 +82,20 @@ def health():
 @app.post("/api/render")
 def render(req: RenderRequest):
     p = req.params
-    if p.z_src <= p.z_lens:
-        raise HTTPException(400, "source plane must be behind the lens (z_src > z_lens)")
+    planes = list(p.z_srcs) if p.z_srcs else [p.z_src]
+    if not 1 <= len(planes) <= MAX_SRC_PLANES:
+        raise HTTPException(400, f"between 1 and {MAX_SRC_PLANES} source planes are supported")
+    if any(not (0 < z <= 10000) for z in planes):
+        raise HTTPException(400, "source planes must lie in front of the observer (0 < z <= 10000)")
+    if any(b < a for a, b in zip(planes, planes[1:])):
+        raise HTTPException(400, "source planes must be listed nearest first")
+    if planes[-1] <= p.z_lens:
+        raise HTTPException(400, "the farthest source plane must be behind the lens (z_src > z_lens)")
     rays = p.width * p.height * p.ss * p.ss
-    if rays > MAX_RAYS:
-        raise HTTPException(400, f"{p.width}x{p.height} at {p.ss}x{p.ss} super-sampling is {rays:,} rays, "
-                                 f"over the {MAX_RAYS:,} limit. Lower the resolution or the super-sampling.")
+    if rays * len(planes) > MAX_RAYS:
+        raise HTTPException(400, f"{p.width}x{p.height} at {p.ss}x{p.ss} super-sampling with {len(planes)} "
+                                 f"source plane(s) is {rays * len(planes):,} ray hits, over the {MAX_RAYS:,} "
+                                 f"limit. Lower the resolution, the super-sampling or the number of planes.")
     if not LENS_BIN.exists():
         raise HTTPException(503, f"lens binary not found at {LENS_BIN}. Build it with `make -C src` "
                                  f"or set LENS_BIN.")
@@ -101,7 +114,7 @@ def render(req: RenderRequest):
             "--k-total", repr(p.k_total),
             "--width", str(p.width), "--height", str(p.height), "--ss", str(p.ss),
             "--fov", repr(p.fov),
-            "--z-lens", repr(p.z_lens), "--z-src", repr(p.z_src),
+            "--z-lens", repr(p.z_lens), "--z-src", ",".join(repr(z) for z in planes),
             "--step", repr(p.step), "--eps", repr(p.eps),
             "--checker", repr(p.checker),
         ]
@@ -134,10 +147,12 @@ def render(req: RenderRequest):
 
         # Source-plane hit positions: float32 (x, y) per ray, NaN = miss. Pixel-major:
         # each pixel's ss*ss sub-samples are consecutive (sub-pixel row-major).
+        # One such block per source plane, nearest first.
         # The browser colours these, so patterns/colormaps change without re-tracing.
         src_map = map_path.read_bytes() if map_path.exists() else b""
-        if src_map and len(src_map) != rays * 8:
-            raise HTTPException(500, f"src-map has {len(src_map)} bytes, expected {rays * 8}")
+        if src_map and len(src_map) != rays * 8 * len(planes):
+            raise HTTPException(500, f"src-map has {len(src_map)} bytes, expected {rays * 8 * len(planes)} "
+                                     f"({len(planes)} source plane(s)). Rebuild the engine with `make -C src`.")
 
     return {
         "image": "data:image/png;base64," + base64.b64encode(buf.getvalue()).decode(),

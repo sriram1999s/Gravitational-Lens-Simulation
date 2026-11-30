@@ -36,24 +36,32 @@ MB.initScene = function (canvas) {
   const lineMat = (color, opacity) =>
     new THREE.LineBasicMaterial({ color, transparent: true, opacity });
 
-  // One canvas + texture for the source pattern, reused across geometry rebuilds
-  // (the rebuild disposes materials, not this texture).
-  let srcCanvas = null, srcTex = null;
-  function sourceTexture() {
-    if (!srcTex) {
-      srcCanvas = document.createElement('canvas');
-      srcTex = new THREE.CanvasTexture(srcCanvas);
+  // One canvas + texture per source plane (keyed by plane id), reused across geometry
+  // rebuilds (the rebuild disposes materials, not these textures).
+  const srcTex = new Map();   // id -> { canvas, tex }
+  function sourceTexture(S) {
+    let t = srcTex.get(S.id);
+    if (!t) {
+      const canvas = document.createElement('canvas');
+      t = { canvas, tex: new THREE.CanvasTexture(canvas) };
+      srcTex.set(S.id, t);
     }
-    return srcTex;
+    return t.tex;
   }
 
-  /** Repaint the 3D source-plane texture from the current pattern settings. */
+  /** Repaint the 3D source-plane textures from each plane's pattern settings. */
   MB.updateSourceTexture = function () {
-    if (!srcTex || !MB.paintSource || MB.lens.showSrc3D === false) return;
+    if (!MB.paintSource || MB.lens.showSrc3D === false) return;
     const L = MB.lens, [W, H] = MB.RESOLUTIONS[L.res];
-    const st = { z_src: L.zSrc, fov_y: L.fov, width: W, height: H };
-    MB.paintSource(srcCanvas, st, 512, Math.round(512 * H / W), 1);
-    srcTex.needsUpdate = true;
+    for (const S of MB.sources) {
+      const t = srcTex.get(S.id);
+      if (!t) continue;
+      const st = { z_src: S.z, fov_y: L.fov, width: W, height: H };
+      MB.paintSource(t.canvas, st, 512, Math.round(512 * H / W), 1, S);
+      t.tex.needsUpdate = true;
+    }
+    // drop textures of removed planes
+    for (const [id, t] of srcTex) if (!MB.sources.some(S => S.id === id)) { t.tex.dispose(); srcTex.delete(id); }
   };
 
   MB.updateGeometry = function () {
@@ -66,7 +74,8 @@ MB.initScene = function (canvas) {
     const L = MB.lens;
     const [W, H] = MB.RESOLUTIONS[L.res];
     const t = Math.tan(L.fov / 2), aspect = W / H;
-    const zObs = -L.zLens, zSrc = L.zSrc - L.zLens;
+    const zFar = MB.farthestSourceZ();
+    const zObs = -L.zLens, zSrc = zFar - L.zLens;
     const V = (x, y, z) => new THREE.Vector3(x, y, z);
 
     function rect(z, dist, color, opacity) {
@@ -77,27 +86,35 @@ MB.initScene = function (canvas) {
       return [hx, hy];
     }
 
-    // source plane footprint + frustum edges from the observer
-    const [sx, sy] = rect(zSrc, L.zSrc, 0xffb347, 0.6);
-    const corners = [V(-sx, -sy, zSrc), V(sx, -sy, zSrc), V(sx, sy, zSrc), V(-sx, sy, zSrc)];
+    // frustum edges from the observer to the farthest source plane
+    const [fx, fy] = [aspect * t * zFar, t * zFar];
+    const corners = [V(-fx, -fy, zSrc), V(fx, -fy, zSrc), V(fx, fy, zSrc), V(-fx, fy, zSrc)];
     const fr = [];
     for (const c of corners) fr.push(V(0, 0, zObs), c);
     geo.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(fr), lineMat(0x6ec1e4, 0.18)));
 
-    // The source pattern itself, painted inside the orange frame.
+    // Each source plane: footprint frame (the edited one brighter) and its pattern.
     // `geo` is rotated with -r as its x axis (see below), so a point at engine
     // x lands at local -x. Flip the plane in x to put the image the right way
     // round: seen from behind the observer it matches the "Source plane" view.
-    if (L.showSrc3D !== false && MB.paintSource) {
-      const plane = new THREE.Mesh(
-        new THREE.PlaneGeometry(2 * sx, 2 * sy),
-        new THREE.MeshBasicMaterial({ map: sourceTexture(), side: THREE.DoubleSide,
-                                      transparent: true, opacity: 0.9, depthWrite: false }));
-      plane.position.set(0, 0, zSrc);
-      plane.scale.x = -1;
-      geo.add(plane);
-      MB.updateSourceTexture();
-    }
+    // Several planes: add their light (as the lensed image does) so a near plane doesn't hide a far one.
+    const SRC_FRAME = [0xffb347, 0x7fd67f, 0xc58cff, 0x5fd3e0];
+    const blending = MB.sources.length > 1 ? THREE.AdditiveBlending : THREE.NormalBlending;
+    MB.sortedSources().forEach((S, i) => {
+      const zl = S.z - L.zLens;
+      const active = S === MB.shade;
+      const [sx, sy] = rect(zl, S.z, SRC_FRAME[i % SRC_FRAME.length], active ? 0.75 : 0.4);
+      if (L.showSrc3D !== false && MB.paintSource && S.visible !== false) {
+        const plane = new THREE.Mesh(
+          new THREE.PlaneGeometry(2 * sx, 2 * sy),
+          new THREE.MeshBasicMaterial({ map: sourceTexture(S), side: THREE.DoubleSide,
+                                        transparent: true, opacity: 0.9, depthWrite: false, blending }));
+        plane.position.set(0, 0, zl);
+        plane.scale.x = -1;
+        geo.add(plane);
+      }
+    });
+    MB.updateSourceTexture();
 
     // lens plane footprint (where the builder's z = 0 sits)
     rect(0, L.zLens, 0x6ec1e4, 0.35);

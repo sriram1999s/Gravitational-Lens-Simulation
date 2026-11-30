@@ -100,12 +100,13 @@ bool load_ply(const std::string& path, PlyPoints& out, std::string& err)
     if (vi < 0) { err = "no 'vertex' element in header"; return false; }
 
     const Element& V = elems[vi];
-    int ix = -1, iy = -1, iz = -1;
+    int ix = -1, iy = -1, iz = -1, ik = -1;
     for (size_t j = 0; j < V.props.size(); ++j) {
         if (V.props[j].type == "list") { err = "list property inside vertex element is not supported"; return false; }
         if (V.props[j].name == "x") ix = (int)j;
         if (V.props[j].name == "y") iy = (int)j;
         if (V.props[j].name == "z") iz = (int)j;
+        if (V.props[j].name == "k") ik = (int)j;
     }
     if (ix < 0 || iy < 0 || iz < 0) { err = "vertex element lacks x, y or z"; return false; }
 
@@ -127,6 +128,7 @@ bool load_ply(const std::string& path, PlyPoints& out, std::string& err)
 
     // ---- read vertices ----
     out.x.resize(V.count); out.y.resize(V.count); out.z.resize(V.count);
+    if (ik >= 0) out.k.resize(V.count); else out.k.clear();
 
     if (ascii) {
         std::vector<double> vals(V.props.size());
@@ -139,6 +141,7 @@ bool load_ply(const std::string& path, PlyPoints& out, std::string& err)
                 }
             }
             out.x[r] = (float)vals[ix]; out.y[r] = (float)vals[iy]; out.z[r] = (float)vals[iz];
+            if (ik >= 0) out.k[r] = (float)vals[ik];
         }
     } else {
         std::vector<size_t> offs(V.props.size());
@@ -153,6 +156,7 @@ bool load_ply(const std::string& path, PlyPoints& out, std::string& err)
             out.x[r] = (float)read_scalar(&buf[offs[ix]], V.props[ix].type);
             out.y[r] = (float)read_scalar(&buf[offs[iy]], V.props[iy].type);
             out.z[r] = (float)read_scalar(&buf[offs[iz]], V.props[iz].type);
+            if (ik >= 0) out.k[r] = (float)read_scalar(&buf[offs[ik]], V.props[ik].type);
         }
     }
     return true;
